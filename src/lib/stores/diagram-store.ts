@@ -384,10 +384,12 @@ interface DiagramState {
 const ALL_NODE_TYPES = new Set([
   "namespace",
   "ingress",
+  "gateway",
   "service",
   "deployment",
   "pod",
   "external",
+  "cloud_service",
 ]);
 
 export const useDiagramStore = create<DiagramState>((set, get) => ({

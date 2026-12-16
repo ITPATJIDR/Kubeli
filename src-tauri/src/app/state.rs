@@ -6,7 +6,7 @@ use crate::commands::logs::LogStreamManager;
 use crate::commands::portforward::{PortForwardManager, PortForwardWatchManager};
 use crate::commands::shell::ShellSessionManager;
 use crate::commands::watch::WatchManager;
-use crate::k8s::AppState;
+use crate::k8s::{AppState, ResourceCacheStore, ResourceReflectorStore};
 use crate::oidc::commands::OidcState;
 use std::sync::Arc;
 use tauri::Manager;
@@ -14,6 +14,7 @@ use tauri::Manager;
 pub fn register(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
     builder
         .manage(AppState::new())
+        .manage(Arc::new(ResourceReflectorStore::new()))
         .manage(Arc::new(WatchManager::new()))
         .manage(Arc::new(LogStreamManager::new()))
         .manage(Arc::new(ShellSessionManager::new()))
@@ -54,4 +55,33 @@ pub fn initialize_ai_session_store(app: &mut tauri::App) {
         }
     };
     app.manage(session_store);
+}
+
+pub fn initialize_resource_cache_store(app: &mut tauri::App) {
+    let db_path = match app.path().app_data_dir() {
+        Ok(dir) => dir.join("resource_cache.db"),
+        Err(e) => {
+            tracing::error!(
+                "Failed to get app data directory: {e}; using in-memory resource cache"
+            );
+            std::path::PathBuf::from(":memory:")
+        }
+    };
+    let cache_store = match ResourceCacheStore::new(db_path.clone()) {
+        Ok(store) => Arc::new(store),
+        Err(e) => {
+            tracing::error!(
+                "Failed to create resource cache at {:?}: {e}; using in-memory cache",
+                db_path
+            );
+            match ResourceCacheStore::new(std::path::PathBuf::from(":memory:")) {
+                Ok(store) => Arc::new(store),
+                Err(e) => {
+                    tracing::error!("Failed to create in-memory resource cache: {e}");
+                    return;
+                }
+            }
+        }
+    };
+    app.manage(cache_store);
 }

@@ -1,11 +1,15 @@
 use crate::k8s::AppState;
+use k8s_openapi::api::apps::v1::ReplicaSet;
+use k8s_openapi::api::core::v1::Pod;
 use kube::{
-    api::{DynamicObject, ListParams, Patch, PatchParams},
+    api::{DynamicObject, ListParams, PartialObjectMeta, Patch, PatchParams},
     discovery::ApiResource,
-    Api,
+    Api, ResourceExt,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 use tauri::{command, State};
 
 /// ArgoCD Application sync status
@@ -572,6 +576,364 @@ pub async fn get_argocd_operation_state(
     })
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArgoCDGraphNode {
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+    pub namespace: Option<String>,
+    pub group: Option<String>,
+    pub version: Option<String>,
+    pub sync_status: Option<String>,
+    pub health_status: Option<String>,
+    pub health_message: Option<String>,
+    pub requires_pruning: bool,
+    pub is_root: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArgoCDGraphEdge {
+    pub id: String,
+    pub source: String,
+    pub target: String,
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArgoCDGraph {
+    pub app_name: String,
+    pub app_namespace: String,
+    pub sync_status: String,
+    pub health_status: String,
+    pub revision: Option<String>,
+    pub nodes: Vec<ArgoCDGraphNode>,
+    pub edges: Vec<ArgoCDGraphEdge>,
+}
+
+fn res_node_id(kind: &str, namespace: Option<&str>, name: &str) -> String {
+    format!(
+        "res-{}-{}-{}",
+        kind.to_ascii_lowercase(),
+        namespace.unwrap_or("_cluster"),
+        name
+    )
+}
+
+fn build_argocd_graph(
+    app: &DynamicObject,
+    replicasets: &[PartialObjectMeta<ReplicaSet>],
+    pods: &[PartialObjectMeta<Pod>],
+) -> ArgoCDGraph {
+    let app_name = app.metadata.name.clone().unwrap_or_default();
+    let app_namespace = app
+        .metadata
+        .namespace
+        .clone()
+        .unwrap_or_else(|| "argocd".to_string());
+    let dest_ns = app
+        .data
+        .get("spec")
+        .and_then(|s| s.get("destination"))
+        .and_then(|d| d.get("namespace"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+
+    let sync_obj = app.data.get("status").and_then(|s| s.get("sync"));
+    let sync_status = sync_obj
+        .and_then(|s| s.get("status"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("Unknown")
+        .to_string();
+    let revision = sync_obj
+        .and_then(|s| s.get("revision"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.chars().take(8).collect::<String>());
+
+    let health_obj = app.data.get("status").and_then(|s| s.get("health"));
+    let health_status = health_obj
+        .and_then(|h| h.get("status"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("Unknown")
+        .to_string();
+    let app_health_message = health_obj
+        .and_then(|h| h.get("message"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+
+    let root_id = format!("app-{}-{}", app_namespace, app_name);
+    let mut nodes = vec![ArgoCDGraphNode {
+        id: root_id.clone(),
+        kind: "Application".to_string(),
+        name: app_name.clone(),
+        namespace: Some(app_namespace.clone()),
+        group: Some("argoproj.io".to_string()),
+        version: Some("v1alpha1".to_string()),
+        sync_status: Some(sync_status.clone()),
+        health_status: Some(health_status.clone()),
+        health_message: app_health_message,
+        requires_pruning: false,
+        is_root: true,
+    }];
+    let mut edges: Vec<ArgoCDGraphEdge> = Vec::new();
+    let mut seen_nodes: HashSet<String> = HashSet::from([root_id.clone()]);
+    let mut seen_edges: HashSet<String> = HashSet::new();
+
+    // Index managed resources by (kind_lower, ns, name) so ownerReferences can link to them.
+    let mut managed_ids: HashMap<(String, String, String), String> = HashMap::new();
+
+    if let Some(resources) = app
+        .data
+        .get("status")
+        .and_then(|s| s.get("resources"))
+        .and_then(|r| r.as_array())
+    {
+        for res in resources {
+            let kind = res
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Resource")
+                .to_string();
+            let name = res
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            if name.is_empty() {
+                continue;
+            }
+            let ns = res
+                .get("namespace")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .or_else(|| dest_ns.clone());
+            let id = res_node_id(&kind, ns.as_deref(), &name);
+
+            if seen_nodes.insert(id.clone()) {
+                managed_ids.insert(
+                    (
+                        kind.to_ascii_lowercase(),
+                        ns.clone().unwrap_or_default(),
+                        name.clone(),
+                    ),
+                    id.clone(),
+                );
+                nodes.push(ArgoCDGraphNode {
+                    id: id.clone(),
+                    kind: kind.clone(),
+                    name,
+                    namespace: ns,
+                    group: res
+                        .get("group")
+                        .and_then(|v| v.as_str())
+                        .filter(|g| !g.is_empty())
+                        .map(str::to_string),
+                    version: res
+                        .get("version")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    sync_status: res
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    health_status: res
+                        .get("health")
+                        .and_then(|h| h.get("status"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    health_message: res
+                        .get("health")
+                        .and_then(|h| h.get("message"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    requires_pruning: res
+                        .get("requiresPruning")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    is_root: false,
+                });
+
+                let edge_id = format!("edge-{}-to-{}", root_id, id);
+                if seen_edges.insert(edge_id.clone()) {
+                    edges.push(ArgoCDGraphEdge {
+                        id: edge_id,
+                        source: root_id.clone(),
+                        target: id,
+                        label: None,
+                    });
+                }
+            }
+        }
+    }
+
+    // Enrich tree with ReplicaSets owned by managed Deployments
+    let mut rs_ids: HashMap<(String, String), String> = HashMap::new();
+    for rs in replicasets {
+        let ns = rs.namespace().unwrap_or_default();
+        let name = rs.name_any();
+        let owners = rs.metadata.owner_references.as_deref().unwrap_or_default();
+        let Some(deploy_owner) = owners.iter().find(|o| o.kind == "Deployment") else {
+            continue;
+        };
+        let Some(parent_id) = managed_ids.get(&(
+            "deployment".to_string(),
+            ns.clone(),
+            deploy_owner.name.clone(),
+        )) else {
+            continue;
+        };
+        let rs_id = res_node_id("ReplicaSet", Some(&ns), &name);
+        rs_ids.insert((ns.clone(), name.clone()), rs_id.clone());
+        if seen_nodes.insert(rs_id.clone()) {
+            nodes.push(ArgoCDGraphNode {
+                id: rs_id.clone(),
+                kind: "ReplicaSet".to_string(),
+                name,
+                namespace: Some(ns),
+                group: Some("apps".to_string()),
+                version: Some("v1".to_string()),
+                sync_status: None,
+                health_status: Some("Healthy".to_string()),
+                health_message: None,
+                requires_pruning: false,
+                is_root: false,
+            });
+        }
+        let edge_id = format!("edge-{}-to-{}", parent_id, rs_id);
+        if seen_edges.insert(edge_id.clone()) {
+            edges.push(ArgoCDGraphEdge {
+                id: edge_id,
+                source: parent_id.clone(),
+                target: rs_id,
+                label: Some("owns".to_string()),
+            });
+        }
+    }
+
+    // Enrich tree with Pods owned by ReplicaSets / StatefulSets / DaemonSets / Jobs
+    for pod in pods {
+        let ns = pod.namespace().unwrap_or_default();
+        let name = pod.name_any();
+        let owners = pod.metadata.owner_references.as_deref().unwrap_or_default();
+        let parent_id = owners.iter().find_map(|o| {
+            let kind_lower = o.kind.to_ascii_lowercase();
+            if kind_lower == "replicaset" {
+                rs_ids
+                    .get(&(ns.clone(), o.name.clone()))
+                    .or_else(|| managed_ids.get(&(kind_lower, ns.clone(), o.name.clone())))
+                    .cloned()
+            } else {
+                managed_ids
+                    .get(&(kind_lower, ns.clone(), o.name.clone()))
+                    .cloned()
+            }
+        });
+        let Some(parent_id) = parent_id else {
+            continue;
+        };
+        let pod_id = res_node_id("Pod", Some(&ns), &name);
+        if seen_nodes.insert(pod_id.clone()) {
+            nodes.push(ArgoCDGraphNode {
+                id: pod_id.clone(),
+                kind: "Pod".to_string(),
+                name,
+                namespace: Some(ns),
+                group: None,
+                version: Some("v1".to_string()),
+                sync_status: None,
+                health_status: Some("Healthy".to_string()),
+                health_message: None,
+                requires_pruning: false,
+                is_root: false,
+            });
+        }
+        let edge_id = format!("edge-{}-to-{}", parent_id, pod_id);
+        if seen_edges.insert(edge_id.clone()) {
+            edges.push(ArgoCDGraphEdge {
+                id: edge_id,
+                source: parent_id,
+                target: pod_id,
+                label: Some("owns".to_string()),
+            });
+        }
+    }
+
+    ArgoCDGraph {
+        app_name,
+        app_namespace,
+        sync_status,
+        health_status,
+        revision,
+        nodes,
+        edges,
+    }
+}
+
+/// Build an ArgoCD Application Resource Tree graph from `status.resources[]`
+/// enriched with ReplicaSet -> Pod ownership from the target namespaces.
+#[command]
+pub async fn get_argocd_application_graph(
+    state: State<'_, AppState>,
+    name: String,
+    namespace: String,
+) -> Result<ArgoCDGraph, String> {
+    let client = state.k8s.get_client().await.map_err(|e| e.to_string())?;
+    let ar = argocd_api_resource();
+    let api: Api<DynamicObject> = Api::namespaced_with(client.clone(), &namespace, &ar);
+
+    let app = api
+        .get(&name)
+        .await
+        .map_err(|e| format!("Failed to get application: {}", e))?;
+
+    let mut target_namespaces: HashSet<String> = HashSet::new();
+    if let Some(dest_ns) = app
+        .data
+        .get("spec")
+        .and_then(|s| s.get("destination"))
+        .and_then(|d| d.get("namespace"))
+        .and_then(|v| v.as_str())
+    {
+        if !dest_ns.is_empty() {
+            target_namespaces.insert(dest_ns.to_string());
+        }
+    }
+    if let Some(resources) = app
+        .data
+        .get("status")
+        .and_then(|s| s.get("resources"))
+        .and_then(|r| r.as_array())
+    {
+        for res in resources {
+            if let Some(ns) = res.get("namespace").and_then(|v| v.as_str()) {
+                if !ns.is_empty() {
+                    target_namespaces.insert(ns.to_string());
+                }
+            }
+        }
+    }
+
+    let mut replicasets: Vec<PartialObjectMeta<ReplicaSet>> = Vec::new();
+    let mut pods: Vec<PartialObjectMeta<Pod>> = Vec::new();
+    let lp = ListParams::default().limit(500);
+
+    for ns in target_namespaces {
+        let rs_api: Api<ReplicaSet> = Api::namespaced(client.clone(), &ns);
+        let pod_api: Api<Pod> = Api::namespaced(client.clone(), &ns);
+        let (rs_res, pod_res) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(5), rs_api.list_metadata(&lp)),
+            tokio::time::timeout(Duration::from_secs(5), pod_api.list_metadata(&lp))
+        );
+        if let Ok(Ok(list)) = rs_res {
+            replicasets.extend(list.items);
+        }
+        if let Ok(Ok(list)) = pod_res {
+            pods.extend(list.items);
+        }
+    }
+
+    Ok(build_argocd_graph(&app, &replicasets, &pods))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -699,5 +1061,90 @@ mod tests {
             "second"
         );
         assert!(select_history_entry(&history, 99).is_none());
+    }
+
+    #[test]
+    fn build_argocd_graph_builds_tree_and_child_ownership() {
+        let app: super::DynamicObject = serde_json::from_value(json!({
+            "apiVersion": "argoproj.io/v1alpha1",
+            "kind": "Application",
+            "metadata": { "name": "web-app", "namespace": "argocd" },
+            "spec": { "destination": { "namespace": "prod" } },
+            "status": {
+                "sync": { "status": "Synced", "revision": "abcdef123456" },
+                "health": { "status": "Healthy" },
+                "resources": [
+                    {
+                        "group": "apps",
+                        "version": "v1",
+                        "kind": "Deployment",
+                        "namespace": "prod",
+                        "name": "web",
+                        "status": "Synced",
+                        "health": { "status": "Healthy" }
+                    },
+                    {
+                        "version": "v1",
+                        "kind": "Service",
+                        "namespace": "prod",
+                        "name": "web-svc",
+                        "status": "OutOfSync",
+                        "health": { "status": "Healthy" }
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+
+        let rs: super::PartialObjectMeta<super::ReplicaSet> = serde_json::from_value(json!({
+            "metadata": {
+                "name": "web-rs",
+                "namespace": "prod",
+                "ownerReferences": [{
+                    "apiVersion": "apps/v1",
+                    "kind": "Deployment",
+                    "name": "web",
+                    "uid": "deploy-uid-1"
+                }]
+            }
+        }))
+        .unwrap();
+
+        let pod: super::PartialObjectMeta<super::Pod> = serde_json::from_value(json!({
+            "metadata": {
+                "name": "web-rs-xyz",
+                "namespace": "prod",
+                "ownerReferences": [{
+                    "apiVersion": "apps/v1",
+                    "kind": "ReplicaSet",
+                    "name": "web-rs",
+                    "uid": "rs-uid-1"
+                }]
+            }
+        }))
+        .unwrap();
+
+        let graph = super::build_argocd_graph(&app, &[rs], &[pod]);
+        assert_eq!(graph.nodes.len(), 5);
+        assert_eq!(graph.edges.len(), 4);
+        assert!(graph.nodes.iter().any(|n| n.is_root && n.name == "web-app"));
+        assert!(graph
+            .nodes
+            .iter()
+            .any(|n| n.kind == "ReplicaSet" && n.name == "web-rs"));
+        assert!(graph
+            .nodes
+            .iter()
+            .any(|n| n.kind == "Pod" && n.name == "web-rs-xyz"));
+        assert!(graph
+            .edges
+            .iter()
+            .any(|e| e.source == "res-deployment-prod-web"
+                && e.target == "res-replicaset-prod-web-rs"));
+        assert!(graph
+            .edges
+            .iter()
+            .any(|e| e.source == "res-replicaset-prod-web-rs"
+                && e.target == "res-pod-prod-web-rs-xyz"));
     }
 }

@@ -1,6 +1,7 @@
 use crate::commands::metrics::{parse_cpu_to_nanocores, parse_memory_to_bytes};
+use crate::commands::watch::pod_to_info;
 use crate::error::KubeliError;
-use crate::k8s::AppState;
+use crate::k8s::{AppState, ResourceReflectorStore};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use chrono::Utc;
 use flate2::read::GzDecoder;
@@ -24,7 +25,6 @@ use k8s_openapi::api::policy::v1::PodDisruptionBudget;
 use k8s_openapi::api::rbac::v1::{ClusterRole, ClusterRoleBinding, Role, RoleBinding};
 use k8s_openapi::api::scheduling::v1::PriorityClass;
 use k8s_openapi::api::storage::v1::{CSIDriver, CSINode, StorageClass, VolumeAttachment};
-use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, OwnerReference};
 use k8s_openapi::Resource;
 use kube::api::{Api, DeleteParams, ListParams, Patch, PatchParams, PostParams};
@@ -35,6 +35,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io::Read;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{command, State};
 
@@ -42,7 +43,7 @@ const DEFAULT_LIST_PAGE_SIZE: u32 = 500;
 
 /// Paginate Kubernetes list queries in 500-item chunks when no explicit `limit`
 /// is supplied, preventing oversized API responses on large clusters.
-async fn list_items_paginated<K>(
+pub(crate) async fn list_items_paginated<K>(
     api: &Api<K>,
     base_params: &ListParams,
 ) -> Result<Vec<K>, kube::Error>
@@ -625,8 +626,18 @@ pub struct ListOptions {
 #[command]
 pub async fn list_pods(
     state: State<'_, AppState>,
+    reflector: State<'_, Arc<ResourceReflectorStore>>,
     options: ListOptions,
 ) -> Result<Vec<PodInfo>, KubeliError> {
+    if options.label_selector.is_none()
+        && options.field_selector.is_none()
+        && options.limit.is_none()
+    {
+        if let Some(cached) = reflector.get_pods(options.namespace.as_deref()).await {
+            return Ok(cached);
+        }
+    }
+
     let client = state.k8s.get_client().await?;
 
     let mut list_params = ListParams::default();
@@ -648,63 +659,7 @@ pub async fn list_pods(
 
     let pod_list = list_items_paginated(&pods, &list_params).await?;
 
-    let pod_infos: Vec<PodInfo> = pod_list
-        .into_iter()
-        .map(|pod| {
-            let metadata = pod.metadata;
-            let spec = pod.spec.unwrap_or_default();
-            let status = pod.status.unwrap_or_default();
-
-            let init_containers: Vec<ContainerInfo> = spec
-                .init_containers
-                .unwrap_or_default()
-                .iter()
-                .map(|c| {
-                    let cs = status
-                        .init_container_statuses
-                        .as_ref()
-                        .and_then(|statuses| statuses.iter().find(|s| s.name == c.name));
-                    extract_container_info(c, cs, false)
-                })
-                .collect();
-
-            let containers: Vec<ContainerInfo> = spec
-                .containers
-                .iter()
-                .map(|c| {
-                    let cs = status
-                        .container_statuses
-                        .as_ref()
-                        .and_then(|statuses| statuses.iter().find(|s| s.name == c.name));
-                    extract_container_info(c, cs, false)
-                })
-                .collect();
-
-            let ready_count = containers.iter().filter(|c| c.ready).count();
-            let total_count = containers.len();
-            let total_restarts: i32 = containers.iter().map(|c| c.restart_count).sum();
-
-            PodInfo {
-                name: metadata.name.unwrap_or_default(),
-                namespace: metadata.namespace.unwrap_or_default(),
-                uid: metadata.uid.unwrap_or_default(),
-                phase: status.phase.unwrap_or_else(|| "Unknown".to_string()),
-                node_name: spec.node_name,
-                pod_ip: status.pod_ip,
-                host_ip: status.host_ip,
-                init_containers,
-                containers,
-                created_at: metadata.creation_timestamp.map(|t| t.0.to_string()),
-                deletion_timestamp: metadata.deletion_timestamp.map(|t| t.0.to_string()),
-                labels: btree_to_hashmap(metadata.labels),
-                restart_count: total_restarts,
-                ready_containers: format!("{}/{}", ready_count, total_count),
-                service_account: spec.service_account_name,
-                node_selector: btree_to_hashmap(spec.node_selector),
-                tolerations: extract_tolerations(spec.tolerations),
-            }
-        })
-        .collect();
+    let pod_infos: Vec<PodInfo> = pod_list.into_iter().map(pod_to_info).collect();
 
     tracing::info!("Listed {} pods", pod_infos.len());
     Ok(pod_infos)
@@ -737,8 +692,21 @@ pub fn deployment_to_info(deployment: Deployment) -> DeploymentInfo {
 #[command]
 pub async fn list_deployments(
     state: State<'_, AppState>,
+    reflector: State<'_, Arc<ResourceReflectorStore>>,
     options: ListOptions,
 ) -> Result<Vec<DeploymentInfo>, KubeliError> {
+    if options.label_selector.is_none()
+        && options.field_selector.is_none()
+        && options.limit.is_none()
+    {
+        if let Some(cached) = reflector
+            .get_deployments(options.namespace.as_deref())
+            .await
+        {
+            return Ok(cached);
+        }
+    }
+
     let client = state.k8s.get_client().await?;
 
     let mut list_params = ListParams::default();
@@ -939,9 +907,104 @@ pub async fn list_secrets(
     Ok(secret_infos)
 }
 
+pub(crate) fn node_to_info(node: Node, allocation: NodeAllocation) -> NodeInfo {
+    let metadata = node.metadata;
+    let spec = node.spec.unwrap_or_default();
+    let status = node.status.unwrap_or_default();
+    let unschedulable = spec.unschedulable.unwrap_or(false);
+
+    let node_status = status
+        .conditions
+        .as_ref()
+        .and_then(|conditions| {
+            conditions.iter().find(|c| c.type_ == "Ready").map(|c| {
+                if c.status == "True" {
+                    "Ready"
+                } else {
+                    "NotReady"
+                }
+            })
+        })
+        .unwrap_or("Unknown")
+        .to_string();
+
+    let labels = btree_to_hashmap(metadata.labels.clone());
+    let roles: Vec<String> = labels
+        .keys()
+        .filter_map(|k| {
+            if k.starts_with("node-role.kubernetes.io/") {
+                Some(k.replace("node-role.kubernetes.io/", ""))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    let node_info = status.node_info;
+    let addresses = status.addresses.unwrap_or_default();
+    let internal_ip = addresses
+        .iter()
+        .find(|a| a.type_ == "InternalIP")
+        .map(|a| a.address.clone());
+    let external_ip = addresses
+        .iter()
+        .find(|a| a.type_ == "ExternalIP")
+        .map(|a| a.address.clone());
+
+    let capacity = status.capacity.unwrap_or_default();
+    let allocatable = status.allocatable.unwrap_or_default();
+    let name = metadata.name.unwrap_or_default();
+
+    NodeInfo {
+        name,
+        uid: metadata.uid.unwrap_or_default(),
+        status: node_status,
+        unschedulable,
+        roles: if roles.is_empty() {
+            vec!["<none>".to_string()]
+        } else {
+            roles
+        },
+        version: node_info.as_ref().map(|i| i.kubelet_version.clone()),
+        os_image: node_info.as_ref().map(|i| i.os_image.clone()),
+        kernel_version: node_info.as_ref().map(|i| i.kernel_version.clone()),
+        container_runtime: node_info
+            .as_ref()
+            .map(|i| i.container_runtime_version.clone()),
+        cpu_capacity: capacity.get("cpu").map(|q| q.0.clone()),
+        memory_capacity: capacity.get("memory").map(|q| q.0.clone()),
+        pod_capacity: capacity.get("pods").map(|q| q.0.clone()),
+        created_at: metadata.creation_timestamp.map(|t| t.0.to_string()),
+        labels,
+        internal_ip,
+        external_ip,
+        pods_scheduled: allocation.pods,
+        pods_allocatable: allocatable
+            .get("pods")
+            .and_then(|q| q.0.parse::<i32>().ok()),
+        cpu_requests_milli: allocation.cpu_requests_milli,
+        cpu_allocatable_milli: allocatable
+            .get("cpu")
+            .map(|q| parse_cpu_to_nanocores(&q.0) / 1_000_000)
+            .unwrap_or(0),
+        memory_requests_bytes: allocation.memory_requests_bytes,
+        memory_allocatable_bytes: allocatable
+            .get("memory")
+            .map(|q| parse_memory_to_bytes(&q.0))
+            .unwrap_or(0),
+    }
+}
+
 /// List all nodes
 #[command]
-pub async fn list_nodes(state: State<'_, AppState>) -> Result<Vec<NodeInfo>, KubeliError> {
+pub async fn list_nodes(
+    state: State<'_, AppState>,
+    reflector: State<'_, Arc<ResourceReflectorStore>>,
+) -> Result<Vec<NodeInfo>, KubeliError> {
+    if let Some(cached) = reflector.get_nodes().await {
+        return Ok(cached);
+    }
+
     let client = state.k8s.get_client().await?;
 
     let nodes: Api<Node> = Api::all(client.clone());
@@ -949,9 +1012,6 @@ pub async fn list_nodes(state: State<'_, AppState>) -> Result<Vec<NodeInfo>, Kub
 
     let node_list = list_items_paginated(&nodes, &list_params).await?;
 
-    // One pod list for every node: the alternative is a request per node.
-    // A pod list the user may not read (RBAC) must not fail the node list,
-    // so the columns stay empty instead.
     let pod_api: Api<Pod> = Api::all(client);
     let allocations = match list_items_paginated(&pod_api, &ListParams::default()).await {
         Ok(pods) => allocations_by_node(&pods),
@@ -964,101 +1024,9 @@ pub async fn list_nodes(state: State<'_, AppState>) -> Result<Vec<NodeInfo>, Kub
     let node_infos: Vec<NodeInfo> = node_list
         .into_iter()
         .map(|node| {
-            let metadata = node.metadata;
-            let spec = node.spec.unwrap_or_default();
-            let status = node.status.unwrap_or_default();
-            let unschedulable = spec.unschedulable.unwrap_or(false);
-
-            // Determine node status from conditions.
-            let node_status = status
-                .conditions
-                .as_ref()
-                .and_then(|conditions| {
-                    conditions.iter().find(|c| c.type_ == "Ready").map(|c| {
-                        if c.status == "True" {
-                            "Ready"
-                        } else {
-                            "NotReady"
-                        }
-                    })
-                })
-                .unwrap_or("Unknown")
-                .to_string();
-
-            // Get node roles from labels
-            let labels = btree_to_hashmap(metadata.labels.clone());
-            let roles: Vec<String> = labels
-                .keys()
-                .filter_map(|k| {
-                    if k.starts_with("node-role.kubernetes.io/") {
-                        Some(k.replace("node-role.kubernetes.io/", ""))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-
-            // Get node info
-            let node_info = status.node_info;
-
-            // Get addresses
-            let addresses = status.addresses.unwrap_or_default();
-            let internal_ip = addresses
-                .iter()
-                .find(|a| a.type_ == "InternalIP")
-                .map(|a| a.address.clone());
-            let external_ip = addresses
-                .iter()
-                .find(|a| a.type_ == "ExternalIP")
-                .map(|a| a.address.clone());
-
-            // Get capacity
-            let capacity = status.capacity.unwrap_or_default();
-            // Allocatable is what the scheduler actually has to hand out;
-            // capacity includes what the kubelet reserves for itself.
-            let allocatable = status.allocatable.unwrap_or_default();
-
-            let name = metadata.name.unwrap_or_default();
-            let allocation = allocations.get(&name).copied().unwrap_or_default();
-
-            NodeInfo {
-                name,
-                uid: metadata.uid.unwrap_or_default(),
-                status: node_status,
-                unschedulable,
-                roles: if roles.is_empty() {
-                    vec!["<none>".to_string()]
-                } else {
-                    roles
-                },
-                version: node_info.as_ref().map(|i| i.kubelet_version.clone()),
-                os_image: node_info.as_ref().map(|i| i.os_image.clone()),
-                kernel_version: node_info.as_ref().map(|i| i.kernel_version.clone()),
-                container_runtime: node_info
-                    .as_ref()
-                    .map(|i| i.container_runtime_version.clone()),
-                cpu_capacity: capacity.get("cpu").map(|q| q.0.clone()),
-                memory_capacity: capacity.get("memory").map(|q| q.0.clone()),
-                pod_capacity: capacity.get("pods").map(|q| q.0.clone()),
-                created_at: metadata.creation_timestamp.map(|t| t.0.to_string()),
-                labels,
-                internal_ip,
-                external_ip,
-                pods_scheduled: allocation.pods,
-                pods_allocatable: allocatable
-                    .get("pods")
-                    .and_then(|q| q.0.parse::<i32>().ok()),
-                cpu_requests_milli: allocation.cpu_requests_milli,
-                cpu_allocatable_milli: allocatable
-                    .get("cpu")
-                    .map(|q| parse_cpu_to_nanocores(&q.0) / 1_000_000)
-                    .unwrap_or(0),
-                memory_requests_bytes: allocation.memory_requests_bytes,
-                memory_allocatable_bytes: allocatable
-                    .get("memory")
-                    .map(|q| parse_memory_to_bytes(&q.0))
-                    .unwrap_or(0),
-            }
+            let name = node.metadata.name.as_deref().unwrap_or("");
+            let allocation = allocations.get(name).copied().unwrap_or_default();
+            node_to_info(node, allocation)
         })
         .collect();
 
@@ -1656,7 +1624,7 @@ fn resolve_resource_type(resource_type: &str) -> Option<(&str, &str, &str, &str,
             "mutatingwebhookconfigurations",
             false,
         )),
-        // ArgoCD CRDs
+        // ArgoCD & Argo Workflows CRDs
         "application" | "applications" => Some((
             "argoproj.io",
             "v1alpha1",
@@ -1664,6 +1632,9 @@ fn resolve_resource_type(resource_type: &str) -> Option<(&str, &str, &str, &str,
             "applications",
             true,
         )),
+        "workflow" | "workflows" => {
+            Some(("argoproj.io", "v1alpha1", "Workflow", "workflows", true))
+        }
         // Flux CRDs
         "kustomization" | "kustomizations" => Some((
             "kustomize.toolkit.fluxcd.io",
@@ -2287,11 +2258,48 @@ pub struct EventInfo {
 }
 
 /// List all events in a namespace or all namespaces
+pub(crate) fn event_to_info(event: Event) -> EventInfo {
+    let metadata = event.metadata;
+    let involved = event.involved_object;
+
+    EventInfo {
+        name: metadata.name.unwrap_or_default(),
+        namespace: metadata.namespace.unwrap_or_default(),
+        uid: metadata.uid.unwrap_or_default(),
+        event_type: event.type_.unwrap_or_else(|| "Normal".to_string()),
+        reason: event.reason.unwrap_or_default(),
+        message: event.message.unwrap_or_default(),
+        involved_object: EventInvolvedObject {
+            kind: involved.kind.unwrap_or_default(),
+            name: involved.name.unwrap_or_default(),
+            namespace: involved.namespace,
+            uid: involved.uid,
+            field_path: involved.field_path,
+        },
+        count: event.count.unwrap_or(1),
+        first_timestamp: event.first_timestamp.map(|t| t.0.to_string()),
+        last_timestamp: event.last_timestamp.map(|t| t.0.to_string()),
+        source_component: event.source.as_ref().and_then(|s| s.component.clone()),
+        source_host: event.source.and_then(|s| s.host),
+        created_at: metadata.creation_timestamp.map(|t| t.0.to_string()),
+    }
+}
+
 #[command]
 pub async fn list_events(
     state: State<'_, AppState>,
+    reflector: State<'_, Arc<ResourceReflectorStore>>,
     options: ListOptions,
 ) -> Result<Vec<EventInfo>, KubeliError> {
+    if options.label_selector.is_none()
+        && options.field_selector.is_none()
+        && options.limit.is_none()
+    {
+        if let Some(cached) = reflector.get_events(options.namespace.as_deref()).await {
+            return Ok(cached);
+        }
+    }
+
     let client = state.k8s.get_client().await?;
 
     let mut list_params = ListParams::default();
@@ -2312,36 +2320,7 @@ pub async fn list_events(
     };
 
     let event_list = list_items_paginated(&events, &list_params).await?;
-
-    let event_infos: Vec<EventInfo> = event_list
-        .into_iter()
-        .map(|event| {
-            let metadata = event.metadata;
-            let involved = event.involved_object;
-
-            EventInfo {
-                name: metadata.name.unwrap_or_default(),
-                namespace: metadata.namespace.unwrap_or_default(),
-                uid: metadata.uid.unwrap_or_default(),
-                event_type: event.type_.unwrap_or_else(|| "Normal".to_string()),
-                reason: event.reason.unwrap_or_default(),
-                message: event.message.unwrap_or_default(),
-                involved_object: EventInvolvedObject {
-                    kind: involved.kind.unwrap_or_default(),
-                    name: involved.name.unwrap_or_default(),
-                    namespace: involved.namespace,
-                    uid: involved.uid,
-                    field_path: involved.field_path,
-                },
-                count: event.count.unwrap_or(1),
-                first_timestamp: event.first_timestamp.map(|t| t.0.to_string()),
-                last_timestamp: event.last_timestamp.map(|t| t.0.to_string()),
-                source_component: event.source.as_ref().and_then(|s| s.component.clone()),
-                source_host: event.source.and_then(|s| s.host),
-                created_at: metadata.creation_timestamp.map(|t| t.0.to_string()),
-            }
-        })
-        .collect();
+    let event_infos: Vec<EventInfo> = event_list.into_iter().map(event_to_info).collect();
 
     tracing::info!("Listed {} events", event_infos.len());
     Ok(event_infos)
@@ -4598,12 +4577,148 @@ pub struct CRDInfo {
     pub labels: HashMap<String, String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct GitOpsCapabilities {
+    pub flux: bool,
+    pub argocd: bool,
+    pub argo_workflows: bool,
+}
+
+fn detect_gitops_from_discovery(
+    group_names: &[String],
+    argoproj_kinds: &[String],
+) -> GitOpsCapabilities {
+    let flux = group_names
+        .iter()
+        .any(|name| name.ends_with("toolkit.fluxcd.io"));
+    let has_argoproj = group_names.iter().any(|name| name == "argoproj.io");
+    let argocd = has_argoproj && argoproj_kinds.iter().any(|k| k == "Application");
+    let argo_workflows = has_argoproj && argoproj_kinds.iter().any(|k| k == "Workflow");
+
+    GitOpsCapabilities {
+        flux,
+        argocd,
+        argo_workflows,
+    }
+}
+
+/// Lightweight GitOps detection using Kubernetes API discovery (`/apis` and
+/// `/apis/argoproj.io/v1alpha1`) instead of downloading full CRD OpenAPI schemas.
+#[command]
+pub async fn detect_gitops_capabilities(
+    state: State<'_, AppState>,
+) -> Result<GitOpsCapabilities, KubeliError> {
+    let client = state.k8s.get_client().await?;
+
+    let api_groups =
+        tokio::time::timeout(std::time::Duration::from_secs(10), client.list_api_groups())
+            .await
+            .map_err(|_| KubeliError::unknown("Timed out discovering API groups"))??;
+
+    let group_names: Vec<String> = api_groups.groups.into_iter().map(|g| g.name).collect();
+    let has_argoproj = group_names.iter().any(|name| name == "argoproj.io");
+
+    let argoproj_kinds: Vec<String> = if has_argoproj {
+        let res_list = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client.list_api_group_resources("argoproj.io/v1alpha1"),
+        )
+        .await
+        .map_err(|_| KubeliError::unknown("Timed out discovering argoproj.io resources"))??;
+        res_list.resources.into_iter().map(|r| r.kind).collect()
+    } else {
+        Vec::new()
+    };
+
+    Ok(detect_gitops_from_discovery(&group_names, &argoproj_kinds))
+}
+
+/// Minimal CRD projection used when listing CRDs so `openAPIV3Schema`
+/// is skipped during JSON streaming.
+#[derive(Debug, Clone, Deserialize)]
+struct MinimalCrd {
+    metadata: kube::api::ObjectMeta,
+    spec: MinimalCrdSpec,
+    #[serde(default)]
+    status: Option<MinimalCrdStatus>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct MinimalCrdSpec {
+    group: String,
+    scope: String,
+    names: MinimalCrdNames,
+    #[serde(default)]
+    versions: Vec<MinimalCrdVersion>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct MinimalCrdNames {
+    kind: String,
+    #[serde(default)]
+    singular: Option<String>,
+    plural: String,
+    #[serde(default, rename = "shortNames")]
+    short_names: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct MinimalCrdVersion {
+    name: String,
+    served: bool,
+    storage: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct MinimalCrdStatus {
+    #[serde(default, rename = "storedVersions")]
+    stored_versions: Option<Vec<String>>,
+    #[serde(default)]
+    conditions: Option<Vec<MinimalCrdCondition>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct MinimalCrdCondition {
+    #[serde(rename = "type")]
+    type_: String,
+    status: String,
+}
+
+impl kube::Resource for MinimalCrd {
+    type DynamicType = ();
+    type Scope = kube::core::ClusterResourceScope;
+
+    fn kind(_: &()) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::Borrowed("CustomResourceDefinition")
+    }
+
+    fn group(_: &()) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::Borrowed("apiextensions.k8s.io")
+    }
+
+    fn version(_: &()) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::Borrowed("v1")
+    }
+
+    fn plural(_: &()) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::Borrowed("customresourcedefinitions")
+    }
+
+    fn meta(&self) -> &kube::api::ObjectMeta {
+        &self.metadata
+    }
+
+    fn meta_mut(&mut self) -> &mut kube::api::ObjectMeta {
+        &mut self.metadata
+    }
+}
+
 #[command]
 pub async fn list_crds(state: State<'_, AppState>) -> Result<Vec<CRDInfo>, KubeliError> {
     tracing::info!("Listing CRDs");
     let client = state.k8s.get_client().await?;
 
-    let api: Api<CustomResourceDefinition> = Api::all(client.clone());
+    let api: Api<MinimalCrd> = Api::all(client.clone());
     let list = list_items_paginated(&api, &ListParams::default()).await?;
 
     let infos: Vec<CRDInfo> = list
@@ -5260,6 +5375,34 @@ pub async fn list_validating_webhooks(
 mod tests {
     use super::*;
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelectorRequirement;
+
+    #[test]
+    fn detect_gitops_from_discovery_checks_groups_and_argoproj_kinds() {
+        let groups = vec![
+            "apps".to_string(),
+            "source.toolkit.fluxcd.io".to_string(),
+            "argoproj.io".to_string(),
+        ];
+        let kinds = vec!["Application".to_string(), "Workflow".to_string()];
+        assert_eq!(
+            detect_gitops_from_discovery(&groups, &kinds),
+            GitOpsCapabilities {
+                flux: true,
+                argocd: true,
+                argo_workflows: true,
+            }
+        );
+
+        let only_workflows = vec!["Workflow".to_string(), "CronWorkflow".to_string()];
+        assert_eq!(
+            detect_gitops_from_discovery(&["argoproj.io".to_string()], &only_workflows),
+            GitOpsCapabilities {
+                flux: false,
+                argocd: false,
+                argo_workflows: true,
+            }
+        );
+    }
 
     #[test]
     fn label_selector_query_preserves_labels_and_expressions() {

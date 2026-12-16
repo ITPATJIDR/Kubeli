@@ -1,6 +1,6 @@
 import type { StatusBadgeTone } from "./statusBadgeStyles";
 
-export type BadgeNamespace = "common" | "workloads" | "storage" | "helm" | "argocd";
+export type BadgeNamespace = "common" | "workloads" | "storage" | "helm" | "argocd" | "argoWorkflows";
 
 export interface BadgeNamespaceKeys {
   common:
@@ -45,6 +45,14 @@ export interface BadgeNamespaceKeys {
     | "degraded"
     | "suspended"
     | "missing"
+    | "unknown";
+  argoWorkflows:
+    | "pending"
+    | "running"
+    | "succeeded"
+    | "failed"
+    | "error"
+    | "suspended"
     | "unknown";
 }
 
@@ -184,6 +192,16 @@ export const argoCDHealthStatusConfig = {
   suspended: { tone: "neutral", label: { namespace: "argocd", key: "suspended" } },
   missing: { tone: "warning", label: { namespace: "argocd", key: "missing" } },
   unknown: { tone: "neutral", label: { namespace: "argocd", key: "unknown" } },
+} as const satisfies Record<string, StatusBadgeConfig>;
+
+export const argoWorkflowPhaseConfig = {
+  pending: { tone: "warning", label: { namespace: "argoWorkflows", key: "pending" } },
+  running: { tone: "info", label: { namespace: "argoWorkflows", key: "running" } },
+  succeeded: { tone: "success", label: { namespace: "argoWorkflows", key: "succeeded" } },
+  failed: { tone: "danger", label: { namespace: "argoWorkflows", key: "failed" } },
+  error: { tone: "danger", label: { namespace: "argoWorkflows", key: "error" } },
+  suspended: { tone: "warning", label: { namespace: "argoWorkflows", key: "suspended" } },
+  unknown: { tone: "neutral", label: { namespace: "argoWorkflows", key: "unknown" } },
 } as const satisfies Record<string, StatusBadgeConfig>;
 
 export const crdScopeLabels = {

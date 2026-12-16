@@ -34,10 +34,14 @@ export function createNamespacedHook<T>(
  */
 export function createClusterScopedHook<T>(
   displayName: string,
-  listFn: () => Promise<T[]>
+  listFn: () => Promise<T[]>,
+  defaultOptions: UseK8sResourcesOptions = {}
 ): (options?: UseK8sResourcesOptions) => UseK8sResourcesReturn<T> {
   return function useResource(options: UseK8sResourcesOptions = {}) {
-    return useClusterScopedResource(displayName, listFn, options);
+    return useClusterScopedResource(displayName, listFn, {
+      ...defaultOptions,
+      ...options,
+    });
   };
 }
 

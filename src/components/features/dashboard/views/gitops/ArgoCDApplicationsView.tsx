@@ -1,8 +1,8 @@
 "use client";
 
-import { useState } from "react";
+import { lazy, Suspense, useState } from "react";
 import { useTranslations } from "next-intl";
-import { Copy, Trash2, Eye, RefreshCw, Zap } from "lucide-react";
+import { Copy, Trash2, Eye, RefreshCw, Zap, GitFork } from "lucide-react";
 import { toast } from "sonner";
 import { useArgoCDApplications } from "@/lib/hooks/useK8sResources";
 import { useRefreshOnDelete } from "@/lib/hooks/useRefreshOnDelete";
@@ -20,6 +20,12 @@ import {
   syncArgoCDApplication,
 } from "@/lib/tauri/commands";
 
+const ArgoCDGraphDialog = lazy(() =>
+  import("../../../resources/components/argocd/ArgoCDGraphDialog").then(
+    (m) => ({ default: m.ArgoCDGraphDialog })
+  )
+);
+
 export function ArgoCDApplicationsView() {
   const t = useTranslations("common");
   const tArgo = useTranslations("argocd");
@@ -30,10 +36,19 @@ export function ArgoCDApplicationsView() {
   const { openResourceDetail, handleDeleteFromContext } = useResourceDetail();
   const [sortKey, setSortKey] = useState<string | null>("created_at");
   const [sortDirection, setSortDirection] = useState<SortDirection>("desc");
+  const [graphTarget, setGraphTarget] = useState<{
+    name: string;
+    namespace: string;
+  } | null>(null);
 
   useRefreshOnDelete(refresh);
 
   const getApplicationContextMenu = (a: ArgoCDApplicationInfo): ContextMenuItemDef[] => [
+    {
+      label: tArgo("viewGraph"),
+      icon: <GitFork className="size-4" />,
+      onClick: () => setGraphTarget({ name: a.name, namespace: a.namespace }),
+    },
     {
       label: t("viewDetails"),
       icon: <Eye className="size-4" />,
@@ -114,21 +129,34 @@ export function ArgoCDApplicationsView() {
   ];
 
   return (
-    <ResourceList
-      title={tArgo("applications")}
-      data={data}
-      columns={argoCDApplicationColumns}
-      isLoading={isLoading}
-      error={error}
-      onRefresh={refresh}
-      onRowClick={(a) => openResourceDetail("application", a.name, a.namespace)}
-      getRowKey={(a) => `${a.namespace}/${a.name}`}
-      getRowNamespace={(a) => a.namespace}
-      emptyMessage={tArgo("noApplications")}
-      contextMenuItems={getApplicationContextMenu}
-      sortKey={sortKey}
-      sortDirection={sortDirection}
-      onSortChange={(key, dir) => { setSortKey(key); setSortDirection(dir); }}
-    />
+    <>
+      <ResourceList
+        title={tArgo("applications")}
+        data={data}
+        columns={argoCDApplicationColumns}
+        isLoading={isLoading}
+        error={error}
+        onRefresh={refresh}
+        onRowClick={(a) => openResourceDetail("application", a.name, a.namespace)}
+        getRowKey={(a) => `${a.namespace}/${a.name}`}
+        getRowNamespace={(a) => a.namespace}
+        emptyMessage={tArgo("noApplications")}
+        contextMenuItems={getApplicationContextMenu}
+        sortKey={sortKey}
+        sortDirection={sortDirection}
+        onSortChange={(key, dir) => { setSortKey(key); setSortDirection(dir); }}
+      />
+      {graphTarget && (
+        <Suspense fallback={null}>
+          <ArgoCDGraphDialog
+            open={!!graphTarget}
+            onOpenChange={(open) => { if (!open) setGraphTarget(null); }}
+            name={graphTarget.name}
+            namespace={graphTarget.namespace}
+            onMutated={refresh}
+          />
+        </Suspense>
+      )}
+    </>
   );
 }

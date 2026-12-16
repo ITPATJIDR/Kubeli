@@ -129,10 +129,38 @@ export const YamlTab = forwardRef<YamlTabHandle, YamlTabProps>(function YamlTab(
   }, [isActive, remeasureAndLayoutEditor]);
 
   const handleSearch = () => {
-    if (editorRef.current) {
-      editorRef.current.focus();
-      editorRef.current.getAction("actions.find")?.run();
+    const editor = editorRef.current;
+    if (!editor) return;
+    editor.focus();
+    const findController = editor.getContribution("editor.contrib.findController") as {
+      start?: (opts: {
+        forceRevealReplace: boolean;
+        seedSearchStringFromSelection: string;
+        seedSearchStringFromNonEmptySelection: boolean;
+        seedSearchStringFromGlobalClipboard: boolean;
+        shouldFocus: number;
+        shouldAnimate: boolean;
+        updateSearchScope: boolean;
+        loop: boolean;
+      }) => void;
+    } | null;
+    if (findController?.start) {
+      findController.start({
+        forceRevealReplace: false,
+        seedSearchStringFromSelection: "single",
+        seedSearchStringFromNonEmptySelection: false,
+        seedSearchStringFromGlobalClipboard: false,
+        shouldFocus: 1,
+        shouldAnimate: true,
+        updateSearchScope: false,
+        loop: true,
+      });
+      return;
     }
+    requestAnimationFrame(() => {
+      editor.focus();
+      editor.trigger("kubeli", "actions.find", null);
+    });
   };
 
   const focusEditor = () => {

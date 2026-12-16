@@ -61,6 +61,7 @@ export const AGGREGATED_LOG_WORKLOADS = [
   "replicaset",
   "job",
   "cronjob",
+  "workflow",
 ] as const;
 
 export type WorkloadLogKind = (typeof AGGREGATED_LOG_WORKLOADS)[number];
@@ -77,7 +78,20 @@ export const WORKLOAD_KIND_LABELS: Record<WorkloadLogKind, string> = {
   replicaset: "ReplicaSet",
   job: "Job",
   cronjob: "CronJob",
+  workflow: "Argo Workflow",
 };
+
+function isPodEligibleForLogs(kind: WorkloadLogKind, phase: string): boolean {
+  if (kind === "workflow") {
+    return (
+      phase === "Running" ||
+      phase === "Pending" ||
+      phase === "Succeeded" ||
+      phase === "Failed"
+    );
+  }
+  return phase === "Running" || phase === "Pending";
+}
 
 /**
  * Label carrying a Job's controller UID, newest spelling first. Kubernetes
@@ -137,7 +151,7 @@ async function cronjobSelectors(
  * CronJobs are the exception: they resolve through their Jobs first.
  */
 const WORKLOAD_LISTERS: Record<
-  WorkloadLogKind,
+  Exclude<WorkloadLogKind, "workflow">,
   (namespace: string) => Promise<Array<{ name: string; selector_query: string }>>
 > = {
   deployment: (namespace) => listDeployments({ namespace }),
@@ -286,26 +300,31 @@ export function useWorkloadLogs(
   // Fetch workload selector + initial pod list
   const fetchPods = useCallback(async () => {
     try {
-      const workloads = await WORKLOAD_LISTERS[kind](namespace);
-      const workload = workloads.find((w) => w.name === workloadName);
-      if (!workload) {
-        // A CronJob resolves through its Jobs, so "no match" here just means it
-        // has no Jobs left (between runs, or history already collected) — an
-        // empty log view, not a missing workload.
-        if (mountedRef.current) {
-          if (kind === "cronjob") {
-            selectorQueryRef.current = "";
-            setPods([]);
-          } else {
-            setError(
-              toKubeliError(`${WORKLOAD_KIND_LABELS[kind]} ${workloadName} not found`)
-            );
+      let labelSelector = "";
+      if (kind === "workflow") {
+        labelSelector = `workflows.argoproj.io/workflow=${workloadName}`;
+      } else {
+        const workloads = await WORKLOAD_LISTERS[kind](namespace);
+        const workload = workloads.find((w) => w.name === workloadName);
+        if (!workload) {
+          // A CronJob resolves through its Jobs, so "no match" here just means it
+          // has no Jobs left (between runs, or history already collected) — an
+          // empty log view, not a missing workload.
+          if (mountedRef.current) {
+            if (kind === "cronjob") {
+              selectorQueryRef.current = "";
+              setPods([]);
+            } else {
+              setError(
+                toKubeliError(`${WORKLOAD_KIND_LABELS[kind]} ${workloadName} not found`)
+              );
+            }
           }
+          return [];
         }
-        return [];
-      }
 
-      const labelSelector = workload.selector_query;
+        labelSelector = workload.selector_query;
+      }
       selectorQueryRef.current = labelSelector;
 
       if (!labelSelector) {
@@ -314,9 +333,7 @@ export function useWorkloadLogs(
       }
 
       const podList = await listPods({ namespace, label_selector: labelSelector });
-      const activePods = podList.filter(
-        (p) => p.phase === "Running" || p.phase === "Pending"
-      );
+      const activePods = podList.filter((p) => isPodEligibleForLogs(kind, p.phase));
       if (mountedRef.current) {
         setPods(activePods);
       }
@@ -591,7 +608,7 @@ export function useWorkloadLogs(
               switch (watchEvent.type) {
                 case "Added": {
                   const pod = watchEvent.data as PodInfo;
-                  if (pod.phase !== "Running" && pod.phase !== "Pending") return prev;
+                  if (!isPodEligibleForLogs(kind, pod.phase)) return prev;
                   // Don't add duplicates
                   if (prev.some((p) => p.uid === pod.uid)) {
                     return prev.map((p) => p.uid === pod.uid ? pod : p);
@@ -600,7 +617,7 @@ export function useWorkloadLogs(
                 }
                 case "Modified": {
                   const pod = watchEvent.data as PodInfo;
-                  if (pod.phase !== "Running" && pod.phase !== "Pending") {
+                  if (!isPodEligibleForLogs(kind, pod.phase)) {
                     // No longer active - remove
                     return prev.filter((p) => p.uid !== pod.uid);
                   }
@@ -616,9 +633,7 @@ export function useWorkloadLogs(
                 }
                 case "Restarted": {
                   const allPods = watchEvent.data as PodInfo[];
-                  return allPods.filter(
-                    (p) => p.phase === "Running" || p.phase === "Pending"
-                  );
+                  return allPods.filter((p) => isPodEligibleForLogs(kind, p.phase));
                 }
                 default:
                   return prev;

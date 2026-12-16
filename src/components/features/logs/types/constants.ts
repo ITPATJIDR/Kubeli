@@ -6,8 +6,8 @@ export type LogLevel = "error" | "warn" | "info" | "debug" | "default";
 
 export const LOG_LEVEL_COLORS: Record<LogLevel, string> = {
   error: "text-destructive",
-  warn: "text-yellow-500",
-  info: "text-blue-500",
+  warn: "text-amber-500 dark:text-amber-400",
+  info: "text-foreground",
   debug: "text-muted-foreground",
   default: "text-foreground",
 };

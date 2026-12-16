@@ -2,6 +2,7 @@ import type {
   HelmReleaseInfo,
   FluxKustomizationInfo,
   ArgoCDApplicationInfo,
+  ArgoWorkflowInfo,
 } from "@/lib/types";
 import type { Column, TranslateFunc } from "../types";
 import { NamespaceColorDot } from "../components/NamespaceColorDot";
@@ -9,7 +10,8 @@ import { HelmStatusBadge } from "../components/badges/HelmStatusBadge";
 import { FluxKustomizationStatusBadge } from "../components/badges/FluxKustomizationStatusBadge";
 import { ArgoCDSyncStatusBadge } from "../components/badges/ArgoCDSyncStatusBadge";
 import { ArgoCDHealthStatusBadge } from "../components/badges/ArgoCDHealthStatusBadge";
-import { formatAge } from "../lib/utils";
+import { ArgoWorkflowPhaseBadge } from "../components/badges/ArgoWorkflowPhaseBadge";
+import { formatAge, formatDuration } from "../lib/utils";
 
 export const helmReleaseColumns: Column<HelmReleaseInfo>[] = [
   {
@@ -306,5 +308,71 @@ export const argoCDApplicationColumns: Column<ArgoCDApplicationInfo>[] = [
     label: "AGE",
     sortable: true,
     render: (a) => (a.created_at ? formatAge(a.created_at) : "-"),
+  },
+];
+
+export const argoWorkflowColumns: Column<ArgoWorkflowInfo>[] = [
+  {
+    key: "name",
+    label: "NAME",
+    sortable: true,
+    render: (w) => <span className="font-medium">{w.name}</span>,
+  },
+  {
+    key: "namespace",
+    label: "NAMESPACE",
+    sortable: true,
+    render: (w) => (
+      <div className="flex items-center gap-1.5">
+        <NamespaceColorDot namespace={w.namespace} />
+        <span className="text-muted-foreground">{w.namespace}</span>
+      </div>
+    ),
+  },
+  {
+    key: "phase",
+    label: "PHASE",
+    sortable: true,
+    render: (w) => (
+      <ArgoWorkflowPhaseBadge phase={w.phase} suspended={w.suspended} />
+    ),
+  },
+  {
+    key: "progress",
+    label: "PROGRESS",
+    sortable: true,
+    render: (w) => (
+      <span className="text-muted-foreground font-mono text-xs">
+        {w.progress || "-"}
+      </span>
+    ),
+  },
+  {
+    key: "duration_secs",
+    label: "DURATION",
+    sortable: true,
+    render: (w) => (
+      <span className="text-muted-foreground font-mono text-xs">
+        {w.duration_secs !== null && w.duration_secs !== undefined
+          ? formatDuration(w.duration_secs)
+          : "-"}
+      </span>
+    ),
+  },
+  {
+    key: "entrypoint",
+    label: "ENTRYPOINT",
+    sortable: true,
+    render: (w) => (
+      <span className="text-muted-foreground truncate max-w-[180px] block">
+        {w.template_ref ? `${w.template_ref} (${w.entrypoint || "-"})` : w.entrypoint || "-"}
+      </span>
+    ),
+  },
+  {
+    key: "created_at",
+    label: "AGE",
+    sortable: true,
+    render: (w) => (w.created_at ? formatAge(w.created_at) : "-"),
   },
 ];

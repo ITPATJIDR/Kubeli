@@ -1,6 +1,7 @@
 import { renderHook, act } from "@testing-library/react";
 import { useK8sResource } from "../useK8sResource";
 import { useClusterStore } from "../../../stores/cluster-store";
+import { useResourceCacheStore } from "../../../stores/resource-cache-store";
 import type { ResourceHookConfig } from "../types";
 import { IDLE_GRACE_MS } from "../../useAppActive";
 
@@ -31,6 +32,7 @@ describe("useK8sResource", () => {
   beforeEach(() => {
     jest.clearAllMocks();
     jest.useFakeTimers();
+    useResourceCacheStore.getState().clearCache();
     mockListFn.mockResolvedValue([]);
 
     useClusterStore.setState({
@@ -336,6 +338,30 @@ describe("useK8sResource", () => {
     });
     expect(mockListFn).toHaveBeenCalledTimes(callsAtIdle + 1);
   });
+  });
+
+  it("skips re-fetching on mount when cache is fresh within staleTimeMs", async () => {
+    mockListFn.mockResolvedValue([{ uid: "1", name: "p1", namespace: "default" }]);
+
+    const first = renderHook(() =>
+      useK8sResource(watchConfig, { staleTimeMs: 30_000 })
+    );
+    await act(async () => {
+      await flushPromises();
+    });
+    expect(mockListFn).toHaveBeenCalledTimes(1);
+    first.unmount();
+
+    // Remount within 30s -> should serve cache without calling listFn again
+    jest.advanceTimersByTime(10_000);
+    const second = renderHook(() =>
+      useK8sResource(watchConfig, { staleTimeMs: 30_000 })
+    );
+    await act(async () => {
+      await flushPromises();
+    });
+    expect(second.result.current.data).toHaveLength(1);
+    expect(mockListFn).toHaveBeenCalledTimes(1);
   });
 });
 

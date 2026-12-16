@@ -675,7 +675,7 @@ describe("useWorkloadLogs CronJob resolution", () => {
 describe("supportsAggregatedLogs", () => {
   // CronJobs are included: they own Jobs, not pods, and the extra resolution
   // hop through those Jobs is what cronjobSelectors() does.
-  it.each(["deployment", "statefulset", "daemonset", "replicaset", "job", "cronjob"])(
+  it.each(["deployment", "statefulset", "daemonset", "replicaset", "job", "cronjob", "workflow"])(
     "accepts %s",
     (kind) => {
       expect(supportsAggregatedLogs(kind)).toBe(true);

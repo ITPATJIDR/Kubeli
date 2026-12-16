@@ -1,9 +1,12 @@
+use crate::commands::metrics::{parse_cpu_to_nanocores, parse_memory_to_bytes};
 use crate::k8s::AppState;
-use k8s_openapi::api::apps::v1::{Deployment, ReplicaSet};
-use k8s_openapi::api::core::v1::{Namespace, Pod, Service};
+use k8s_openapi::api::apps::v1::{Deployment, ReplicaSet, StatefulSet};
+use k8s_openapi::api::core::v1::{
+    ConfigMap, Namespace, Node, PersistentVolumeClaim, Pod, PodSpec, PodTemplateSpec, Service,
+};
 use k8s_openapi::api::networking::v1::{Ingress, NetworkPolicy};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
-use kube::api::{Api, ListParams, PartialObjectMeta};
+use kube::api::{Api, ApiResource, DynamicObject, GroupVersionKind, ListParams, PartialObjectMeta};
 use kube::ResourceExt;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -16,10 +19,13 @@ use tauri::{command, State};
 pub enum NodeType {
     Namespace,
     Ingress,
+    Gateway,
     Service,
     Deployment,
     Pod,
     External,
+    #[serde(rename = "cloud_service")]
+    CloudService,
 }
 
 /// Node status for visual indicators
@@ -42,6 +48,8 @@ pub enum EdgeType {
     Selects,  // Service selects Pods via labels
     #[serde(rename = "cross_namespace")]
     CrossNamespace, // Cross-namespace Service/Pod/NetworkPolicy connection
+    #[serde(rename = "connects_to")]
+    ConnectsTo, // Workload/Service -> External Cloud Service (S3, DynamoDB, RDS, etc.)
 }
 
 /// A node in the resource graph
@@ -64,6 +72,13 @@ pub struct GraphNode {
     // Sub-flow properties
     pub is_group: bool,             // True for group container nodes
     pub child_count: Option<usize>, // Number of direct children for group sizing
+    // Cost & cloud service metadata
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_monthly_cost: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_service_kind: Option<String>,
 }
 
 /// An edge connecting two nodes
@@ -83,6 +98,8 @@ pub struct GraphData {
     pub edges: Vec<GraphEdge>,
     #[serde(default)]
     pub errors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_monthly_cost: Option<f64>,
 }
 
 /// Helper function to convert BTreeMap to HashMap
@@ -124,15 +141,18 @@ fn get_deployment_status(deployment: &Deployment) -> NodeStatus {
         .as_ref()
         .and_then(|s| s.replicas)
         .unwrap_or(0);
+    workload_status(ready, desired)
+}
 
-    if ready == desired && desired > 0 {
+/// Status from ready/desired replicas. desired == 0 is an intentional
+/// scale-to-zero, not an unknown state, so it renders as healthy (not grey).
+fn workload_status(ready: i32, desired: i32) -> NodeStatus {
+    if ready >= desired {
         NodeStatus::Healthy
     } else if ready > 0 {
         NodeStatus::Warning
-    } else if desired > 0 {
-        NodeStatus::Error
     } else {
-        NodeStatus::Unknown
+        NodeStatus::Error
     }
 }
 
@@ -366,6 +386,923 @@ fn extract_pod_cross_ns_refs(
     refs
 }
 
+const HOURS_PER_MONTH: f64 = 730.0;
+const DEFAULT_CPU_HOURLY_USD: f64 = 0.0416;
+const DEFAULT_MEM_GIB_HOURLY_USD: f64 = 0.0045;
+const DEFAULT_PVC_GIB_MONTHLY_USD: f64 = 0.08;
+const DEFAULT_LOAD_BALANCER_MONTHLY_USD: f64 = 18.25;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CloudServiceRef {
+    provider: &'static str,
+    kind: &'static str,
+    name: String,
+    subtitle: String,
+}
+
+fn sanitize_cloud_token(raw: &str) -> String {
+    let trimmed = raw
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']' | '.'));
+    // Strip scheme + optional user:pass@ so secrets in DSNs never leak into diagram subtitles.
+    let without_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let without_creds = without_scheme
+        .rsplit_once('@')
+        .map(|(_, host_part)| host_part)
+        .unwrap_or(without_scheme);
+    without_creds
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(without_creds)
+        .to_string()
+}
+
+fn sanitize_id_part(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+fn extract_cloud_services_from_text(text: &str) -> Vec<CloudServiceRef> {
+    let mut results = Vec::new();
+
+    for raw_token in text.split(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | '(' | ')' | '[' | ']')
+    }) {
+        let trimmed = raw_token.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+
+        let matched: Option<CloudServiceRef> = if let Some(rest) = lower.strip_prefix("s3://") {
+            let bucket = rest.split('/').next().unwrap_or("").trim_matches('.');
+            (!bucket.is_empty()).then(|| CloudServiceRef {
+                provider: "aws",
+                kind: "S3",
+                name: bucket.to_string(),
+                subtitle: format!("s3://{}", bucket),
+            })
+        } else if let Some(rest) = lower.strip_prefix("gs://") {
+            let bucket = rest.split('/').next().unwrap_or("").trim_matches('.');
+            (!bucket.is_empty()).then(|| CloudServiceRef {
+                provider: "gcp",
+                kind: "GCS",
+                name: bucket.to_string(),
+                subtitle: format!("gs://{}", bucket),
+            })
+        } else if lower.starts_with("arn:aws:s3:::") {
+            let bucket = lower
+                .trim_start_matches("arn:aws:s3:::")
+                .split('/')
+                .next()
+                .unwrap_or("");
+            (!bucket.is_empty()).then(|| CloudServiceRef {
+                provider: "aws",
+                kind: "S3",
+                name: bucket.to_string(),
+                subtitle: format!("arn:aws:s3:::{}", bucket),
+            })
+        } else if lower.starts_with("arn:aws:dynamodb:") {
+            let table = lower
+                .split(":table/")
+                .nth(1)
+                .and_then(|s| s.split('/').next())
+                .unwrap_or("dynamodb");
+            Some(CloudServiceRef {
+                provider: "aws",
+                kind: "DynamoDB",
+                name: table.to_string(),
+                subtitle: format!("DynamoDB table: {}", table),
+            })
+        } else if lower.starts_with("arn:aws:sqs:") {
+            let queue = lower.rsplit(':').next().unwrap_or("sqs");
+            Some(CloudServiceRef {
+                provider: "aws",
+                kind: "SQS",
+                name: queue.to_string(),
+                subtitle: format!("SQS queue: {}", queue),
+            })
+        } else if lower.starts_with("arn:aws:sns:") {
+            let topic = lower.rsplit(':').next().unwrap_or("sns");
+            Some(CloudServiceRef {
+                provider: "aws",
+                kind: "SNS",
+                name: topic.to_string(),
+                subtitle: format!("SNS topic: {}", topic),
+            })
+        } else {
+            let clean = sanitize_cloud_token(trimmed);
+            let clean_lower = clean.to_ascii_lowercase();
+            let host_with_port = clean_lower.split('/').next().unwrap_or("");
+            let host = host_with_port.split(':').next().unwrap_or("");
+            let path = clean_lower.split_once('/').map(|(_, p)| p).unwrap_or("");
+
+            if host.ends_with(".amazonaws.com") {
+                if let Some((bucket, rest)) = host.split_once(".s3.") {
+                    (!bucket.is_empty() && !rest.is_empty()).then(|| CloudServiceRef {
+                        provider: "aws",
+                        kind: "S3",
+                        name: bucket.to_string(),
+                        subtitle: host.to_string(),
+                    })
+                } else if host.starts_with("s3.") || host == "s3.amazonaws.com" {
+                    let bucket = path
+                        .split('/')
+                        .next()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(host);
+                    Some(CloudServiceRef {
+                        provider: "aws",
+                        kind: "S3",
+                        name: bucket.to_string(),
+                        subtitle: host.to_string(),
+                    })
+                } else if host.starts_with("dynamodb.") {
+                    let region = host.split('.').nth(1).unwrap_or("aws");
+                    Some(CloudServiceRef {
+                        provider: "aws",
+                        kind: "DynamoDB",
+                        name: format!("dynamodb-{}", region),
+                        subtitle: host.to_string(),
+                    })
+                } else if host.ends_with(".rds.amazonaws.com") {
+                    let db_id = host.split('.').next().unwrap_or("rds");
+                    Some(CloudServiceRef {
+                        provider: "aws",
+                        kind: "RDS",
+                        name: db_id.to_string(),
+                        subtitle: host.to_string(),
+                    })
+                } else if host.ends_with(".cache.amazonaws.com") {
+                    let cluster = host.split('.').next().unwrap_or("elasticache");
+                    Some(CloudServiceRef {
+                        provider: "aws",
+                        kind: "ElastiCache",
+                        name: cluster.to_string(),
+                        subtitle: host.to_string(),
+                    })
+                } else if host.starts_with("sqs.") {
+                    let queue = path
+                        .rsplit('/')
+                        .next()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(host);
+                    Some(CloudServiceRef {
+                        provider: "aws",
+                        kind: "SQS",
+                        name: queue.to_string(),
+                        subtitle: host.to_string(),
+                    })
+                } else if host.starts_with("sns.") {
+                    let region = host.split('.').nth(1).unwrap_or("aws");
+                    Some(CloudServiceRef {
+                        provider: "aws",
+                        kind: "SNS",
+                        name: format!("sns-{}", region),
+                        subtitle: host.to_string(),
+                    })
+                } else if host.ends_with(".es.amazonaws.com")
+                    || host.ends_with(".aoss.amazonaws.com")
+                {
+                    let domain = host.split('.').next().unwrap_or("opensearch");
+                    Some(CloudServiceRef {
+                        provider: "aws",
+                        kind: "OpenSearch",
+                        name: domain.to_string(),
+                        subtitle: host.to_string(),
+                    })
+                } else if host.contains(".kafka.") {
+                    let cluster = host.split('.').next().unwrap_or("msk");
+                    Some(CloudServiceRef {
+                        provider: "aws",
+                        kind: "MSK",
+                        name: cluster.to_string(),
+                        subtitle: host.to_string(),
+                    })
+                } else {
+                    None
+                }
+            } else if host == "storage.googleapis.com" {
+                let bucket = path
+                    .split('/')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("gcs");
+                Some(CloudServiceRef {
+                    provider: "gcp",
+                    kind: "GCS",
+                    name: bucket.to_string(),
+                    subtitle: host.to_string(),
+                })
+            } else if host.ends_with(".sql.goog") {
+                let inst = host.split('.').next().unwrap_or("cloudsql");
+                Some(CloudServiceRef {
+                    provider: "gcp",
+                    kind: "Cloud SQL",
+                    name: inst.to_string(),
+                    subtitle: host.to_string(),
+                })
+            } else if host == "pubsub.googleapis.com" {
+                Some(CloudServiceRef {
+                    provider: "gcp",
+                    kind: "Pub/Sub",
+                    name: "pubsub".to_string(),
+                    subtitle: host.to_string(),
+                })
+            } else if let Some(acct) = host.strip_suffix(".blob.core.windows.net") {
+                (!acct.is_empty()).then(|| CloudServiceRef {
+                    provider: "azure",
+                    kind: "Azure Blob",
+                    name: acct.to_string(),
+                    subtitle: host.to_string(),
+                })
+            } else if let Some(srv) = host.strip_suffix(".database.windows.net") {
+                (!srv.is_empty()).then(|| CloudServiceRef {
+                    provider: "azure",
+                    kind: "Azure SQL",
+                    name: srv.to_string(),
+                    subtitle: host.to_string(),
+                })
+            } else if let Some(ns) = host.strip_suffix(".servicebus.windows.net") {
+                (!ns.is_empty()).then(|| CloudServiceRef {
+                    provider: "azure",
+                    kind: "Service Bus",
+                    name: ns.to_string(),
+                    subtitle: host.to_string(),
+                })
+            } else if let Some(cache) = host.strip_suffix(".redis.cache.windows.net") {
+                (!cache.is_empty()).then(|| CloudServiceRef {
+                    provider: "azure",
+                    kind: "Azure Redis",
+                    name: cache.to_string(),
+                    subtitle: host.to_string(),
+                })
+            } else {
+                None
+            }
+        };
+
+        if let Some(item) = matched {
+            if !results.contains(&item) {
+                results.push(item);
+            }
+        }
+    }
+
+    results
+}
+
+/// Cloud services a pod spec talks to: env (name + value), args, and the
+/// ConfigMaps it consumes. Works on a live Pod's spec or a workload template,
+/// so scaled-to-zero (0/0) workloads still show their S3/RDS/... targets.
+fn extract_cloud_services_from_pod_spec(
+    spec: Option<&PodSpec>,
+    ns: &str,
+    config_maps: &ConfigMapIndex,
+) -> Vec<CloudServiceRef> {
+    let mut refs = Vec::new();
+    let Some(spec) = spec else {
+        return refs;
+    };
+    let push_all = |items: Vec<CloudServiceRef>, refs: &mut Vec<CloudServiceRef>| {
+        for item in items {
+            if !refs.contains(&item) {
+                refs.push(item);
+            }
+        }
+    };
+
+    for c in spec
+        .containers
+        .iter()
+        .chain(spec.init_containers.iter().flatten())
+    {
+        for env in c.env.iter().flatten() {
+            if let Some(val) = env.value.as_deref() {
+                push_all(cloud_services_from_key_value(&env.name, val), &mut refs);
+            }
+        }
+        for arg in c.args.iter().flatten() {
+            push_all(extract_cloud_services_from_text(arg), &mut refs);
+        }
+    }
+    for (key, value) in configmap_entries_for_pod_spec(spec, ns, config_maps) {
+        push_all(cloud_services_from_key_value(key, value), &mut refs);
+    }
+    refs
+}
+
+/// Like `extract_cloud_services_from_text`, plus a key-name rule for bare
+/// names that carry no scheme or host, e.g. `S3_BUCKET=my-bucket`.
+fn cloud_services_from_key_value(key: &str, value: &str) -> Vec<CloudServiceRef> {
+    let found = extract_cloud_services_from_text(value);
+    if !found.is_empty() {
+        return found;
+    }
+    let key = key.to_ascii_uppercase();
+    let name = value.trim().to_ascii_lowercase();
+    // Only the bucket itself (`S3_BUCKET`, `UPLOAD_BUCKET_NAME`), not
+    // `S3_BUCKET_REGION=ap-southeast-1` or `S3_BUCKET_PREFIX=...`.
+    let names_a_bucket = key.ends_with("BUCKET") || key.ends_with("BUCKET_NAME");
+    if !names_a_bucket || !is_bucket_name(&name) {
+        return found;
+    }
+    let is_gcs = ["GCS", "GCP", "GOOGLE", "GS_"]
+        .iter()
+        .any(|k| key.contains(k));
+    vec![if is_gcs {
+        CloudServiceRef {
+            provider: "gcp",
+            kind: "GCS",
+            subtitle: format!("gs://{}", name),
+            name,
+        }
+    } else {
+        CloudServiceRef {
+            provider: "aws",
+            kind: "S3",
+            subtitle: format!("s3://{}", name),
+            name,
+        }
+    }]
+}
+
+/// S3/GCS bucket naming: 3-63 chars of [a-z0-9.-], starting and ending alphanumeric.
+fn is_bucket_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    (3..=63).contains(&bytes.len())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'.')
+        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+}
+
+fn attach_cloud_service_edge(
+    cloud_nodes: &mut HashMap<String, GraphNode>,
+    edges: &mut Vec<GraphEdge>,
+    seen_edges: &mut HashSet<String>,
+    source_id: &str,
+    cloud_ref: &CloudServiceRef,
+) {
+    let cloud_id = format!(
+        "cloud-{}-{}-{}",
+        cloud_ref.provider,
+        sanitize_id_part(cloud_ref.kind),
+        sanitize_id_part(&cloud_ref.name)
+    );
+    cloud_nodes
+        .entry(cloud_id.clone())
+        .or_insert_with(|| GraphNode {
+            id: cloud_id.clone(),
+            uid: cloud_id.clone(),
+            name: cloud_ref.name.clone(),
+            namespace: None,
+            node_type: NodeType::CloudService,
+            status: NodeStatus::Healthy,
+            labels: HashMap::new(),
+            parent_id: None,
+            ready_status: None,
+            replicas: None,
+            subtitle: Some(cloud_ref.subtitle.clone()),
+            is_group: false,
+            child_count: None,
+            estimated_monthly_cost: None,
+            cloud_provider: Some(cloud_ref.provider.to_string()),
+            cloud_service_kind: Some(cloud_ref.kind.to_string()),
+        });
+    let edge_id = format!("edge-{}-to-{}", source_id, cloud_id);
+    if seen_edges.insert(edge_id.clone()) {
+        edges.push(GraphEdge {
+            id: edge_id,
+            source: source_id.to_string(),
+            target: cloud_id,
+            edge_type: EdgeType::ConnectsTo,
+            label: Some(cloud_ref.kind.to_string()),
+        });
+    }
+}
+
+fn extract_same_ns_service_refs_from_pod_spec(
+    spec: Option<&PodSpec>,
+    current_ns: &str,
+    services_in_ns: &HashSet<String>,
+    config_maps: &ConfigMapIndex,
+) -> Vec<String> {
+    let mut results = Vec::new();
+    let Some(spec) = spec else {
+        return results;
+    };
+    if services_in_ns.is_empty() {
+        return results;
+    }
+
+    let containers = spec
+        .containers
+        .iter()
+        .chain(spec.init_containers.iter().flatten());
+
+    let mut scan_text = |text: &str| {
+        for raw_token in text.split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\'' | ',' | ';' | '/' | '?' | '@' | ':' | '(' | ')' | '[' | ']' | '='
+                )
+        }) {
+            let token = raw_token.trim_matches('.').to_ascii_lowercase();
+            if token.is_empty() {
+                continue;
+            }
+            let candidate = if let Some(prefix) = token.strip_suffix(".svc.cluster.local") {
+                prefix
+                    .split_once('.')
+                    .filter(|(_, ns)| *ns == current_ns)
+                    .map(|(svc, _)| svc)
+            } else if let Some(prefix) = token.strip_suffix(".svc") {
+                prefix
+                    .split_once('.')
+                    .filter(|(_, ns)| *ns == current_ns)
+                    .map(|(svc, _)| svc)
+            } else if let Some((svc, ns)) = token.split_once('.') {
+                (ns == current_ns).then_some(svc)
+            } else {
+                Some(token.as_str())
+            };
+
+            if let Some(svc) = candidate {
+                if services_in_ns.contains(svc) {
+                    let svc_str = svc.to_string();
+                    if !results.contains(&svc_str) {
+                        results.push(svc_str);
+                    }
+                }
+            }
+        }
+    };
+
+    for c in containers {
+        if let Some(envs) = c.env.as_ref() {
+            for env in envs {
+                if let Some(val) = env.value.as_deref() {
+                    scan_text(val);
+                }
+            }
+        }
+        if let Some(args) = c.args.as_ref() {
+            for arg in args {
+                scan_text(arg);
+            }
+        }
+    }
+
+    for (_, value) in configmap_entries_for_pod_spec(spec, current_ns, config_maps) {
+        configmap_value_service_refs(value, current_ns, services_in_ns, &mut results);
+    }
+
+    results
+}
+
+/// ConfigMap data keyed by (namespace, name). Kept in memory only to find
+/// Service hostnames; the values never leave the backend.
+type ConfigMapIndex = HashMap<(String, String), BTreeMap<String, String>>;
+
+/// Upper bound on the ConfigMap text scanned per value (large bundles are skipped).
+const MAX_CONFIGMAP_VALUE_BYTES: usize = 256 * 1024;
+
+fn index_config_maps(config_maps: Vec<ConfigMap>) -> ConfigMapIndex {
+    config_maps
+        .into_iter()
+        .filter_map(|cm| {
+            let ns = cm.metadata.namespace.clone()?;
+            let name = cm.metadata.name.clone()?;
+            let data: BTreeMap<String, String> = cm
+                .data
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|(_, v)| v.len() <= MAX_CONFIGMAP_VALUE_BYTES)
+                .collect();
+            Some(((ns, name), data))
+        })
+        .collect()
+}
+
+/// `(key, value)` entries of the ConfigMaps a pod spec consumes: `envFrom`,
+/// `env[].valueFrom.configMapKeyRef` (keyed by the env var name), and
+/// `configMap` / projected volumes (e.g. a mounted nginx config).
+fn configmap_entries_for_pod_spec<'a>(
+    spec: &'a PodSpec,
+    ns: &str,
+    config_maps: &'a ConfigMapIndex,
+) -> Vec<(&'a str, &'a str)> {
+    let mut whole_maps: Vec<&str> = Vec::new();
+    let mut values: Vec<(&'a str, &'a str)> = Vec::new();
+    let lookup = |name: &str| config_maps.get(&(ns.to_string(), name.to_string()));
+
+    for c in spec
+        .containers
+        .iter()
+        .chain(spec.init_containers.iter().flatten())
+    {
+        for env_from in c.env_from.iter().flatten() {
+            if let Some(r) = env_from.config_map_ref.as_ref() {
+                whole_maps.push(r.name.as_str());
+            }
+        }
+        for env in c.env.iter().flatten() {
+            let Some(key_ref) = env
+                .value_from
+                .as_ref()
+                .and_then(|v| v.config_map_key_ref.as_ref())
+            else {
+                continue;
+            };
+            if let Some(v) = lookup(&key_ref.name).and_then(|d| d.get(&key_ref.key)) {
+                values.push((env.name.as_str(), v.as_str()));
+            }
+        }
+    }
+    for vol in spec.volumes.iter().flatten() {
+        if let Some(cm) = vol.config_map.as_ref() {
+            whole_maps.push(cm.name.as_str());
+        }
+        if let Some(projected) = vol.projected.as_ref() {
+            for src in projected.sources.iter().flatten() {
+                if let Some(cm) = src.config_map.as_ref() {
+                    whole_maps.push(cm.name.as_str());
+                }
+            }
+        }
+    }
+
+    whole_maps.sort_unstable();
+    whole_maps.dedup();
+    for name in whole_maps {
+        if let Some(data) = lookup(name) {
+            values.extend(data.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        }
+    }
+    values
+}
+
+/// Finds same-namespace Service names used as a host inside ConfigMap text.
+/// Stricter than the env/args scan because config files contain many plain
+/// words (`location /api`): a name only counts when the whole value is the
+/// name, or it is used like a host (`//svc`, `svc:8080`, `svc.<ns>[.svc...]`).
+fn configmap_value_service_refs(
+    value: &str,
+    current_ns: &str,
+    services_in_ns: &HashSet<String>,
+    out: &mut Vec<String>,
+) {
+    let lower = value.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let trimmed = lower.trim();
+    let is_name_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+
+    let mut candidates: Vec<&String> = services_in_ns.iter().collect();
+    candidates.sort_unstable();
+    for svc in candidates {
+        if out.contains(svc) {
+            continue;
+        }
+        let used_as_host = trimmed == svc.as_str()
+            || lower.match_indices(svc.as_str()).any(|(i, _)| {
+                let end = i + svc.len();
+                if i > 0 && (is_name_byte(bytes[i - 1]) || bytes[i - 1] == b'.') {
+                    return false;
+                }
+                if end < bytes.len() && is_name_byte(bytes[end]) {
+                    return false;
+                }
+                let after = &lower[end..];
+                if let Some(rest) = after.strip_prefix('.') {
+                    // Qualified name: only when it points at this namespace.
+                    return rest.strip_prefix(current_ns).is_some_and(|tail| {
+                        !tail.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '-')
+                    });
+                }
+                let after_scheme = i >= 2 && &bytes[i - 2..i] == b"//";
+                let port_follows = after
+                    .strip_prefix(':')
+                    .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()));
+                after_scheme || port_follows
+            });
+        if used_as_host {
+            out.push(svc.clone());
+        }
+    }
+}
+
+/// A non-Deployment workload (Argo Rollout, StatefulSet) drawn like a Deployment group.
+struct WorkloadInput {
+    kind: &'static str,
+    id_prefix: &'static str,
+    name: String,
+    ns: String,
+    uid: String,
+    ready: i32,
+    desired: i32,
+    template_labels: HashMap<String, String>,
+    template_spec: Option<PodSpec>,
+}
+
+fn workload_from_statefulset(sts: &StatefulSet) -> WorkloadInput {
+    let spec = sts.spec.as_ref();
+    WorkloadInput {
+        kind: "StatefulSet",
+        id_prefix: "sts",
+        name: sts.name_any(),
+        ns: sts.namespace().unwrap_or_default(),
+        uid: sts.metadata.uid.clone().unwrap_or_default(),
+        ready: sts
+            .status
+            .as_ref()
+            .and_then(|s| s.ready_replicas)
+            .unwrap_or(0),
+        desired: spec.and_then(|s| s.replicas).unwrap_or(1),
+        template_labels: spec
+            .and_then(|s| s.template.metadata.as_ref())
+            .map(|m| btree_to_hashmap(m.labels.clone()))
+            .unwrap_or_default(),
+        template_spec: spec.and_then(|s| s.template.spec.clone()),
+    }
+}
+
+/// Argo Rollout (`argoproj.io/v1alpha1`). The pod template is either inline
+/// (`spec.template`) or borrowed from a Deployment via `spec.workloadRef`.
+fn workload_from_rollout(obj: &DynamicObject, deployments: &[Deployment]) -> WorkloadInput {
+    let ns = obj.namespace().unwrap_or_default();
+    let spec = obj.data.get("spec");
+    let as_i32 = |v: Option<&serde_json::Value>| v.and_then(|v| v.as_i64()).map(|n| n as i32);
+
+    let mut template: Option<PodTemplateSpec> = spec
+        .and_then(|s| s.get("template"))
+        .and_then(|t| serde_json::from_value(t.clone()).ok());
+    if template.is_none() {
+        let workload_ref = spec.and_then(|s| s.get("workloadRef"));
+        let is_deploy_ref = workload_ref
+            .and_then(|w| w.get("kind"))
+            .and_then(|k| k.as_str())
+            == Some("Deployment");
+        if let Some(ref_name) = workload_ref
+            .filter(|_| is_deploy_ref)
+            .and_then(|w| w.get("name"))
+            .and_then(|n| n.as_str())
+        {
+            template = deployments
+                .iter()
+                .find(|d| d.namespace().as_deref() == Some(ns.as_str()) && d.name_any() == ref_name)
+                .and_then(|d| d.spec.as_ref())
+                .map(|s| s.template.clone());
+        }
+    }
+
+    WorkloadInput {
+        kind: "Rollout",
+        id_prefix: "rollout",
+        name: obj.name_any(),
+        uid: obj.metadata.uid.clone().unwrap_or_default(),
+        ready: as_i32(obj.data.get("status").and_then(|s| s.get("readyReplicas"))).unwrap_or(0),
+        desired: as_i32(spec.and_then(|s| s.get("replicas"))).unwrap_or(1),
+        template_labels: template
+            .as_ref()
+            .and_then(|t| t.metadata.as_ref())
+            .map(|m| btree_to_hashmap(m.labels.clone()))
+            .unwrap_or_default(),
+        template_spec: template.and_then(|t| t.spec),
+        ns,
+    }
+}
+
+fn rates_for_instance_type(instance_type: &str) -> (f64, f64) {
+    let lower = instance_type.to_ascii_lowercase();
+    if lower.starts_with("t3") || lower.starts_with("t4g") {
+        (0.036, 0.0040)
+    } else if lower.starts_with("c5") || lower.starts_with("c6") || lower.starts_with("c7") {
+        (0.038, 0.0035)
+    } else if lower.starts_with("r5") || lower.starts_with("r6") || lower.starts_with("r7") {
+        (0.048, 0.0060)
+    } else if lower.starts_with("e2") || lower.starts_with("n2") {
+        (0.034, 0.0045)
+    } else if lower.starts_with("standard_d") || lower.starts_with("m5") || lower.starts_with("m6")
+    {
+        (0.042, 0.0045)
+    } else {
+        (DEFAULT_CPU_HOURLY_USD, DEFAULT_MEM_GIB_HOURLY_USD)
+    }
+}
+
+fn infer_node_pricing(nodes: &[Node]) -> (f64, f64) {
+    let mut cpu_sum = 0.0;
+    let mut mem_sum = 0.0;
+    let mut count = 0usize;
+
+    for node in nodes {
+        let labels = node.metadata.labels.as_ref();
+        let instance_type = labels
+            .and_then(|l| {
+                l.get("node.kubernetes.io/instance-type")
+                    .or_else(|| l.get("beta.kubernetes.io/instance-type"))
+            })
+            .map(String::as_str);
+        if let Some(it) = instance_type {
+            let (c, m) = rates_for_instance_type(it);
+            cpu_sum += c;
+            mem_sum += m;
+            count += 1;
+        }
+    }
+
+    if count == 0 {
+        (DEFAULT_CPU_HOURLY_USD, DEFAULT_MEM_GIB_HOURLY_USD)
+    } else {
+        (cpu_sum / count as f64, mem_sum / count as f64)
+    }
+}
+
+fn round_cents(value: f64) -> f64 {
+    (value * 100.0).round() / 100.0
+}
+
+fn classify_lb_endpoint(address: &str, hint: Option<&str>) -> (&'static str, &'static str) {
+    let addr = address.to_ascii_lowercase();
+    let h = hint.unwrap_or("").to_ascii_lowercase();
+
+    if addr.contains(".elb.")
+        || addr.ends_with(".amazonaws.com")
+        || h.contains("alb")
+        || h.contains("nlb")
+    {
+        if h.contains("alb") || addr.starts_with("k8s-") {
+            ("aws", "ALB")
+        } else if h.contains("nlb") || addr.contains("-nlb") {
+            ("aws", "NLB")
+        } else {
+            ("aws", "ELB")
+        }
+    } else if h.contains("gce") || h.contains("gke") {
+        ("gcp", "Cloud LB")
+    } else if h.contains("azure") || h.contains("aks") {
+        ("azure", "Azure LB")
+    } else if h.contains("nginx") {
+        ("cloud", "NGINX LB")
+    } else if h.contains("traefik") {
+        ("cloud", "Traefik LB")
+    } else {
+        ("cloud", "External LB")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attach_external_lb_edge(
+    cloud_nodes: &mut HashMap<String, GraphNode>,
+    edges: &mut Vec<GraphEdge>,
+    seen_edges: &mut HashSet<String>,
+    address: &str,
+    hint: Option<&str>,
+    target_id: &str,
+    edge_label: Option<&str>,
+) {
+    let trimmed = address.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let (provider, kind) = classify_lb_endpoint(trimmed, hint);
+    let short_name = trimmed
+        .split('.')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed);
+    let lb_id = format!("cloud-lb-{}", sanitize_id_part(trimmed));
+
+    cloud_nodes
+        .entry(lb_id.clone())
+        .or_insert_with(|| GraphNode {
+            id: lb_id.clone(),
+            uid: lb_id.clone(),
+            name: short_name.to_string(),
+            namespace: None,
+            node_type: NodeType::CloudService,
+            status: NodeStatus::Healthy,
+            labels: HashMap::new(),
+            parent_id: None,
+            ready_status: None,
+            replicas: None,
+            subtitle: Some(trimmed.to_string()),
+            is_group: false,
+            child_count: None,
+            estimated_monthly_cost: None,
+            cloud_provider: Some(provider.to_string()),
+            cloud_service_kind: Some(kind.to_string()),
+        });
+
+    let edge_id = format!("edge-{}-to-{}", lb_id, target_id);
+    if seen_edges.insert(edge_id.clone()) {
+        edges.push(GraphEdge {
+            id: edge_id,
+            source: lb_id,
+            target: target_id.to_string(),
+            edge_type: EdgeType::Routes,
+            label: edge_label.map(str::to_string),
+        });
+    }
+}
+
+async fn list_dynamic_scoped(
+    client: &kube::Client,
+    group: &str,
+    version: &str,
+    kind: &str,
+    namespaces: &[String],
+) -> Vec<DynamicObject> {
+    let gvk = GroupVersionKind::gvk(group, version, kind);
+    let ar = ApiResource::from_gvk(&gvk);
+    let lp = ListParams::default().limit(GRAPH_LIST_PAGE_LIMIT);
+
+    if namespaces.is_empty() {
+        let api: Api<DynamicObject> = Api::all_with(client.clone(), &ar);
+        tokio::time::timeout(Duration::from_secs(5), api.list(&lp))
+            .await
+            .ok()
+            .and_then(|res| res.ok())
+            .map(|l| l.items)
+            .unwrap_or_default()
+    } else {
+        let mut out = Vec::new();
+        for ns in namespaces {
+            let api: Api<DynamicObject> = Api::namespaced_with(client.clone(), ns, &ar);
+            if let Ok(Ok(list)) = tokio::time::timeout(Duration::from_secs(5), api.list(&lp)).await
+            {
+                out.extend(list.items);
+            }
+        }
+        out
+    }
+}
+
+fn estimate_pod_monthly_cost(pod: &Pod, cpu_hr: f64, mem_gib_hr: f64) -> Option<f64> {
+    let spec = pod.spec.as_ref()?;
+    let mut total_cpu_nanos: u64 = 0;
+    let mut total_mem_bytes: u64 = 0;
+
+    for c in &spec.containers {
+        let res = c.resources.as_ref();
+        let cpu_q = res
+            .and_then(|r| r.requests.as_ref()?.get("cpu"))
+            .or_else(|| res.and_then(|r| r.limits.as_ref()?.get("cpu")));
+        let mem_q = res
+            .and_then(|r| r.requests.as_ref()?.get("memory"))
+            .or_else(|| res.and_then(|r| r.limits.as_ref()?.get("memory")));
+
+        if let Some(q) = cpu_q {
+            total_cpu_nanos = total_cpu_nanos.saturating_add(parse_cpu_to_nanocores(&q.0));
+        }
+        if let Some(q) = mem_q {
+            total_mem_bytes = total_mem_bytes.saturating_add(parse_memory_to_bytes(&q.0));
+        }
+    }
+
+    if total_cpu_nanos == 0 && total_mem_bytes == 0 {
+        return None;
+    }
+
+    let vcpus = total_cpu_nanos as f64 / 1_000_000_000.0;
+    let mem_gib = total_mem_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    Some(round_cents(
+        (vcpus * cpu_hr + mem_gib * mem_gib_hr) * HOURS_PER_MONTH,
+    ))
+}
+
+fn estimate_pvc_monthly_cost(pvc: &PersistentVolumeClaim) -> f64 {
+    let qty = pvc
+        .status
+        .as_ref()
+        .and_then(|s| s.capacity.as_ref()?.get("storage"))
+        .or_else(|| {
+            pvc.spec
+                .as_ref()?
+                .resources
+                .as_ref()?
+                .requests
+                .as_ref()?
+                .get("storage")
+        });
+    let bytes = qty.map(|q| parse_memory_to_bytes(&q.0)).unwrap_or(0);
+    let gib = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    round_cents(gib * DEFAULT_PVC_GIB_MONTHLY_USD)
+}
+
 fn label_selector_matches_labels(
     selector: &LabelSelector,
     labels: &HashMap<String, String>,
@@ -564,7 +1501,8 @@ where
     }
 }
 
-/// Pure graph assembly helper for resource diagram & tracing.
+/// Pure graph assembly helper for resource diagram & tracing (test convenience wrapper).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn build_resource_graph(
     namespaces_list: Vec<PartialObjectMeta<Namespace>>,
@@ -578,9 +1516,54 @@ fn build_resource_graph(
     filter_namespaces: &[String],
     errors: Vec<String>,
 ) -> GraphData {
+    build_resource_graph_with_extras(
+        namespaces_list,
+        deployments,
+        replicasets,
+        pods,
+        services,
+        ingresses,
+        network_policies,
+        cluster_external_services,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        filter_namespaces,
+        errors,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_resource_graph_with_extras(
+    namespaces_list: Vec<PartialObjectMeta<Namespace>>,
+    deployments: Vec<Deployment>,
+    replicasets: Vec<PartialObjectMeta<ReplicaSet>>,
+    pods: Vec<Pod>,
+    services: Vec<Service>,
+    ingresses: Vec<Ingress>,
+    network_policies: Vec<NetworkPolicy>,
+    cluster_external_services: Vec<Service>,
+    cluster_nodes: Vec<Node>,
+    pvcs: Vec<PersistentVolumeClaim>,
+    gateways: Vec<DynamicObject>,
+    http_routes: Vec<DynamicObject>,
+    extra_workloads: Vec<WorkloadInput>,
+    config_maps: Vec<ConfigMap>,
+    filter_namespaces: &[String],
+    errors: Vec<String>,
+) -> GraphData {
+    let config_maps = index_config_maps(config_maps);
     let mut nodes: Vec<GraphNode> = Vec::new();
     let mut edges: Vec<GraphEdge> = Vec::new();
     let mut seen_edges: HashSet<String> = HashSet::new();
+    let (cpu_hr, mem_gib_hr) = infer_node_pricing(&cluster_nodes);
+    let mut ns_cost: HashMap<String, f64> = HashMap::new();
+    let mut deploy_cost: HashMap<String, f64> = HashMap::new();
+    let mut total_cost: f64 = 0.0;
+    let mut cloud_nodes: HashMap<String, GraphNode> = HashMap::new();
 
     // When a single namespace is selected (normal tracing view), omit the outer
     // Namespace wrapper box so Ingress -> Service -> Workload -> Pod flows cleanly.
@@ -630,6 +1613,9 @@ fn build_resource_graph(
                 subtitle: None,
                 is_group: true,
                 child_count: None,
+                estimated_monthly_cost: None,
+                cloud_provider: None,
+                cloud_service_kind: None,
             });
         }
         // Guarantee a Namespace group node exists for every requested namespace
@@ -655,6 +1641,9 @@ fn build_resource_graph(
                 subtitle: None,
                 is_group: true,
                 child_count: None,
+                estimated_monthly_cost: None,
+                cloud_provider: None,
+                cloud_service_kind: None,
             });
         }
     }
@@ -670,6 +1659,15 @@ fn build_resource_graph(
     };
 
     // 2. Deployments (group nodes containing pods)
+    struct DeployRef {
+        id: String,
+        ns: String,
+        template_labels: HashMap<String, String>,
+        template_spec: Option<PodSpec>,
+        has_pods: bool,
+    }
+    let mut deploy_refs: Vec<DeployRef> = Vec::with_capacity(deployments.len());
+
     for deployment in deployments {
         let ns = deployment.namespace().unwrap_or_default();
         let name = deployment.name_any();
@@ -687,8 +1685,25 @@ fn build_resource_graph(
             .as_ref()
             .and_then(|s| s.replicas)
             .unwrap_or(0);
+        let template_labels = deployment
+            .spec
+            .as_ref()
+            .and_then(|s| s.template.metadata.as_ref())
+            .map(|m| btree_to_hashmap(m.labels.clone()))
+            .unwrap_or_default();
+        let template_spec = deployment
+            .spec
+            .as_ref()
+            .and_then(|s| s.template.spec.clone());
 
         deploy_child_count.insert(id.clone(), 0);
+        deploy_refs.push(DeployRef {
+            id: id.clone(),
+            ns: ns.clone(),
+            template_labels,
+            template_spec,
+            has_pods: false,
+        });
         let parent_id = top_level_parent(&ns, &mut ns_child_count);
 
         nodes.push(GraphNode {
@@ -705,10 +1720,49 @@ fn build_resource_graph(
             subtitle: None,
             is_group: true,
             child_count: None,
+            estimated_monthly_cost: None,
+            cloud_provider: None,
+            cloud_service_kind: None,
         });
     }
 
-    // 3. ReplicaSet -> Deployment mapping via ownerReferences
+    // 2b. Argo Rollouts / StatefulSets, drawn like Deployments so Services and
+    // calls still connect when a namespace has no Deployments at all.
+    for wl in extra_workloads {
+        let id = format!("{}-{}-{}", wl.id_prefix, wl.ns, wl.name);
+        if deploy_child_count.contains_key(&id) {
+            continue;
+        }
+        deploy_child_count.insert(id.clone(), 0);
+        let parent_id = top_level_parent(&wl.ns, &mut ns_child_count);
+        nodes.push(GraphNode {
+            id: id.clone(),
+            uid: wl.uid,
+            name: wl.name,
+            namespace: Some(wl.ns.clone()),
+            node_type: NodeType::Deployment,
+            status: workload_status(wl.ready, wl.desired),
+            labels: HashMap::new(),
+            parent_id,
+            ready_status: None,
+            replicas: Some(format!("{}/{}", wl.ready, wl.desired)),
+            subtitle: Some(wl.kind.to_string()),
+            is_group: true,
+            child_count: None,
+            estimated_monthly_cost: None,
+            cloud_provider: None,
+            cloud_service_kind: None,
+        });
+        deploy_refs.push(DeployRef {
+            id,
+            ns: wl.ns,
+            template_labels: wl.template_labels,
+            template_spec: wl.template_spec,
+            has_pods: false,
+        });
+    }
+
+    // 3. ReplicaSet -> Deployment / Rollout mapping via ownerReferences
     let mut rs_to_deploy: HashMap<String, String> = HashMap::new();
     for rs in replicasets {
         let ns = rs.namespace().unwrap_or_default();
@@ -721,9 +1775,14 @@ fn build_resource_graph(
             .as_deref()
             .unwrap_or_default()
             .iter()
-            .find(|o| o.kind == "Deployment")
+            .find(|o| o.kind == "Deployment" || o.kind == "Rollout")
         {
-            rs_to_deploy.insert(uid, format!("deploy-{}-{}", ns, owner.name));
+            let prefix = if owner.kind == "Rollout" {
+                "rollout"
+            } else {
+                "deploy"
+            };
+            rs_to_deploy.insert(uid, format!("{}-{}-{}", prefix, ns, owner.name));
         }
     }
 
@@ -735,6 +1794,7 @@ fn build_resource_graph(
         status: NodeStatus,
         labels: HashMap<String, String>,
         cross_ns_refs: Vec<(String, String)>,
+        spec: Option<PodSpec>,
     }
     let mut pod_refs: Vec<PodRef> = Vec::with_capacity(pods.len());
 
@@ -747,6 +1807,9 @@ fn build_resource_graph(
         let status = get_pod_status(&pod);
         let labels = btree_to_hashmap(pod.metadata.labels.clone());
         let cross_ns_refs = extract_pod_cross_ns_refs(&pod, &ns, &known_namespaces);
+        let cloud_refs = extract_cloud_services_from_pod_spec(pod.spec.as_ref(), &ns, &config_maps);
+        let pod_cost = estimate_pod_monthly_cost(&pod, cpu_hr, mem_gib_hr);
+        let pod_spec = pod.spec.clone();
 
         let container_statuses = pod
             .status
@@ -757,19 +1820,41 @@ fn build_resource_graph(
             format!("{}/{}", ready, statuses.len())
         });
 
-        let parent_deployment_id = pod
-            .metadata
-            .owner_references
-            .as_deref()
-            .unwrap_or_default()
+        let owners = pod.metadata.owner_references.as_deref().unwrap_or_default();
+        let parent_deployment_id = owners
             .iter()
             .find(|o| o.kind == "ReplicaSet")
-            .and_then(|o| rs_to_deploy.get(&o.uid))
-            .filter(|deploy_id| deploy_child_count.contains_key(*deploy_id))
-            .cloned();
+            .and_then(|o| rs_to_deploy.get(&o.uid).cloned())
+            .or_else(|| {
+                owners
+                    .iter()
+                    .find(|o| o.kind == "StatefulSet")
+                    .map(|o| format!("sts-{}-{}", ns, o.name))
+            })
+            .filter(|deploy_id| deploy_child_count.contains_key(deploy_id));
 
         if let Some(deploy_id) = &parent_deployment_id {
             *deploy_child_count.entry(deploy_id.clone()).or_insert(0) += 1;
+            if let Some(dr) = deploy_refs.iter_mut().find(|d| d.id == *deploy_id) {
+                dr.has_pods = true;
+            }
+            if let Some(c) = pod_cost {
+                *deploy_cost.entry(deploy_id.clone()).or_insert(0.0) += c;
+            }
+        }
+        if let Some(c) = pod_cost {
+            *ns_cost.entry(format!("ns-{}", ns)).or_insert(0.0) += c;
+            total_cost += c;
+        }
+
+        for cloud_ref in &cloud_refs {
+            attach_cloud_service_edge(
+                &mut cloud_nodes,
+                &mut edges,
+                &mut seen_edges,
+                &id,
+                cloud_ref,
+            );
         }
 
         let parent_id = if let Some(deploy_id) = parent_deployment_id {
@@ -784,6 +1869,7 @@ fn build_resource_graph(
             status: status.clone(),
             labels,
             cross_ns_refs,
+            spec: pod_spec,
         });
 
         nodes.push(GraphNode {
@@ -800,19 +1886,43 @@ fn build_resource_graph(
             subtitle: None,
             is_group: false,
             child_count: None,
+            estimated_monthly_cost: pod_cost,
+            cloud_provider: None,
+            cloud_service_kind: None,
         });
+    }
+
+    // 4b. Scaled-to-zero workloads (no Pods): cloud targets from the pod template
+    for deploy_ref in deploy_refs.iter().filter(|d| !d.has_pods) {
+        let cloud_refs = extract_cloud_services_from_pod_spec(
+            deploy_ref.template_spec.as_ref(),
+            &deploy_ref.ns,
+            &config_maps,
+        );
+        for cloud_ref in &cloud_refs {
+            attach_cloud_service_edge(
+                &mut cloud_nodes,
+                &mut edges,
+                &mut seen_edges,
+                &deploy_ref.id,
+                cloud_ref,
+            );
+        }
     }
 
     // 5. Services + Service -> Pod edges (via spec.selector matching Pod labels)
     let mut existing_services: HashSet<(String, String)> = HashSet::new();
     let mut service_pods: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut service_deploys: HashMap<String, HashSet<String>> = HashMap::new();
     let mut service_external_targets: Vec<(String, String, String, String)> = Vec::new();
+    let mut service_by_key: HashMap<(String, String), Service> = HashMap::new();
     for service in services {
         let ns = service.namespace().unwrap_or_default();
         let name = service.name_any();
         let uid = service.metadata.uid.clone().unwrap_or_default();
         let id = format!("svc-{}-{}", ns, name);
         existing_services.insert((ns.clone(), name.clone()));
+        service_by_key.insert((ns.clone(), name.clone()), service.clone());
 
         let mut matched_statuses: Vec<&NodeStatus> = Vec::new();
         for pod_ref in &pod_refs {
@@ -835,7 +1945,68 @@ fn build_resource_graph(
             }
         }
 
+        // Fallback: connect Service -> Deployment via template labels when the
+        // Deployment has no Pods (0/0) or the Service matched no Pods at all.
+        {
+            let no_pod_match = matched_statuses.is_empty();
+            for deploy_ref in &deploy_refs {
+                if deploy_ref.ns == ns
+                    && (no_pod_match || !deploy_ref.has_pods)
+                    && service_matches_pod(&service, &deploy_ref.template_labels)
+                {
+                    service_deploys
+                        .entry(id.clone())
+                        .or_default()
+                        .insert(deploy_ref.id.clone());
+                    let edge_id = format!("edge-{}-to-{}", id, deploy_ref.id);
+                    if seen_edges.insert(edge_id.clone()) {
+                        edges.push(GraphEdge {
+                            id: edge_id,
+                            source: id.clone(),
+                            target: deploy_ref.id.clone(),
+                            edge_type: EdgeType::Selects,
+                            label: Some("0 pods".to_string()),
+                        });
+                    }
+                }
+            }
+        }
+
+        let mut svc_cost: Option<f64> = None;
         if let Some(spec) = service.spec.as_ref() {
+            if spec.type_.as_deref() == Some("LoadBalancer") {
+                svc_cost = Some(DEFAULT_LOAD_BALANCER_MONTHLY_USD);
+                *ns_cost.entry(format!("ns-{}", ns)).or_insert(0.0) +=
+                    DEFAULT_LOAD_BALANCER_MONTHLY_USD;
+                total_cost += DEFAULT_LOAD_BALANCER_MONTHLY_USD;
+
+                if let Some(lb_ingresses) = service
+                    .status
+                    .as_ref()
+                    .and_then(|st| st.load_balancer.as_ref())
+                    .and_then(|lb| lb.ingress.as_ref())
+                {
+                    let svc_hint = service
+                        .metadata
+                        .annotations
+                        .as_ref()
+                        .and_then(|a| a.get("service.beta.kubernetes.io/aws-load-balancer-type"))
+                        .map(String::as_str);
+                    for lb_ing in lb_ingresses {
+                        if let Some(addr) = lb_ing.hostname.as_deref().or(lb_ing.ip.as_deref()) {
+                            attach_external_lb_edge(
+                                &mut cloud_nodes,
+                                &mut edges,
+                                &mut seen_edges,
+                                addr,
+                                svc_hint,
+                                &id,
+                                Some("LB"),
+                            );
+                        }
+                    }
+                }
+            }
             if spec.type_.as_deref() == Some("ExternalName") {
                 if let Some(ext_name) = spec.external_name.as_deref() {
                     for (target_svc, target_ns) in
@@ -847,6 +2018,44 @@ fn build_resource_graph(
                             target_svc,
                             target_ns,
                         ));
+                    }
+                    for cloud_ref in extract_cloud_services_from_text(ext_name) {
+                        let cloud_id = format!(
+                            "cloud-{}-{}-{}",
+                            cloud_ref.provider,
+                            sanitize_id_part(cloud_ref.kind),
+                            sanitize_id_part(&cloud_ref.name)
+                        );
+                        cloud_nodes
+                            .entry(cloud_id.clone())
+                            .or_insert_with(|| GraphNode {
+                                id: cloud_id.clone(),
+                                uid: cloud_id.clone(),
+                                name: cloud_ref.name.clone(),
+                                namespace: None,
+                                node_type: NodeType::CloudService,
+                                status: NodeStatus::Healthy,
+                                labels: HashMap::new(),
+                                parent_id: None,
+                                ready_status: None,
+                                replicas: None,
+                                subtitle: Some(cloud_ref.subtitle.clone()),
+                                is_group: false,
+                                child_count: None,
+                                estimated_monthly_cost: None,
+                                cloud_provider: Some(cloud_ref.provider.to_string()),
+                                cloud_service_kind: Some(cloud_ref.kind.to_string()),
+                            });
+                        let edge_id = format!("edge-{}-to-{}", id, cloud_id);
+                        if seen_edges.insert(edge_id.clone()) {
+                            edges.push(GraphEdge {
+                                id: edge_id,
+                                source: id.clone(),
+                                target: cloud_id,
+                                edge_type: EdgeType::ConnectsTo,
+                                label: Some(cloud_ref.kind.to_string()),
+                            });
+                        }
                     }
                 }
             }
@@ -875,6 +2084,9 @@ fn build_resource_graph(
             subtitle,
             is_group: false,
             child_count: None,
+            estimated_monthly_cost: svc_cost,
+            cloud_provider: None,
+            cloud_service_kind: None,
         });
     }
 
@@ -915,6 +2127,38 @@ fn build_resource_graph(
 
         let parent_id = top_level_parent(&ns, &mut ns_child_count);
 
+        if let Some(lb_ingresses) = ingress
+            .status
+            .as_ref()
+            .and_then(|st| st.load_balancer.as_ref())
+            .and_then(|lb| lb.ingress.as_ref())
+        {
+            let class_hint = ingress
+                .spec
+                .as_ref()
+                .and_then(|s| s.ingress_class_name.as_deref())
+                .or_else(|| {
+                    ingress
+                        .metadata
+                        .annotations
+                        .as_ref()
+                        .and_then(|a| a.get("kubernetes.io/ingress.class").map(String::as_str))
+                });
+            for lb_ing in lb_ingresses {
+                if let Some(addr) = lb_ing.hostname.as_deref().or(lb_ing.ip.as_deref()) {
+                    attach_external_lb_edge(
+                        &mut cloud_nodes,
+                        &mut edges,
+                        &mut seen_edges,
+                        addr,
+                        class_hint,
+                        &id,
+                        Some("ingress"),
+                    );
+                }
+            }
+        }
+
         nodes.push(GraphNode {
             id,
             uid,
@@ -929,7 +2173,169 @@ fn build_resource_graph(
             subtitle,
             is_group: false,
             child_count: None,
+            estimated_monthly_cost: None,
+            cloud_provider: None,
+            cloud_service_kind: None,
         });
+    }
+
+    // 6b. Gateway API (Gateway + HTTPRoute -> Service)
+    let mut existing_gateways: HashSet<(String, String)> = HashSet::new();
+    for gw in gateways {
+        let ns = gw.namespace().unwrap_or_default();
+        let name = gw.name_any();
+        let uid = gw.metadata.uid.clone().unwrap_or_default();
+        let id = format!("gw-{}-{}", ns, name);
+        existing_gateways.insert((ns.clone(), name.clone()));
+
+        let class_name = gw
+            .data
+            .get("spec")
+            .and_then(|s| s.get("gatewayClassName"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+
+        let addresses: Vec<String> = gw
+            .data
+            .get("status")
+            .and_then(|st| st.get("addresses"))
+            .and_then(|a| a.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        item.get("value")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        for addr in &addresses {
+            attach_external_lb_edge(
+                &mut cloud_nodes,
+                &mut edges,
+                &mut seen_edges,
+                addr,
+                class_name.as_deref(),
+                &id,
+                Some("gateway"),
+            );
+        }
+
+        let is_accepted = gw
+            .data
+            .get("status")
+            .and_then(|st| st.get("conditions"))
+            .and_then(|c| c.as_array())
+            .map(|arr| {
+                arr.iter().any(|cond| {
+                    matches!(
+                        cond.get("type").and_then(|v| v.as_str()),
+                        Some("Programmed" | "Accepted" | "Ready")
+                    ) && cond.get("status").and_then(|v| v.as_str()) == Some("True")
+                })
+            })
+            .unwrap_or(false);
+
+        let status = if !addresses.is_empty() || is_accepted {
+            NodeStatus::Healthy
+        } else {
+            NodeStatus::Warning
+        };
+        let subtitle = class_name.map(|c| format!("class: {}", c));
+        let parent_id = top_level_parent(&ns, &mut ns_child_count);
+
+        nodes.push(GraphNode {
+            id,
+            uid,
+            name,
+            namespace: Some(ns),
+            node_type: NodeType::Gateway,
+            status,
+            labels: HashMap::new(),
+            parent_id,
+            ready_status: None,
+            replicas: None,
+            subtitle,
+            is_group: false,
+            child_count: None,
+            estimated_monthly_cost: None,
+            cloud_provider: None,
+            cloud_service_kind: None,
+        });
+    }
+
+    for route in http_routes {
+        let route_ns = route.namespace().unwrap_or_default();
+        let route_name = route.name_any();
+        let Some(spec) = route.data.get("spec") else {
+            continue;
+        };
+
+        let parent_gw_ids: Vec<String> = spec
+            .get("parentRefs")
+            .and_then(|p| p.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|p| {
+                        let gw_name = p.get("name").and_then(|v| v.as_str())?;
+                        let gw_ns = p
+                            .get("namespace")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(&route_ns);
+                        existing_gateways
+                            .contains(&(gw_ns.to_string(), gw_name.to_string()))
+                            .then(|| format!("gw-{}-{}", gw_ns, gw_name))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if parent_gw_ids.is_empty() {
+            continue;
+        }
+
+        let target_svc_ids: Vec<String> = spec
+            .get("rules")
+            .and_then(|r| r.as_array())
+            .map(|rules| {
+                rules
+                    .iter()
+                    .flat_map(|rule| {
+                        rule.get("backendRefs")
+                            .and_then(|b| b.as_array())
+                            .into_iter()
+                            .flatten()
+                    })
+                    .filter_map(|b| {
+                        let svc_name = b.get("name").and_then(|v| v.as_str())?;
+                        let svc_ns = b
+                            .get("namespace")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(&route_ns);
+                        existing_services
+                            .contains(&(svc_ns.to_string(), svc_name.to_string()))
+                            .then(|| format!("svc-{}-{}", svc_ns, svc_name))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        for gw_id in &parent_gw_ids {
+            for svc_id in &target_svc_ids {
+                let edge_id = format!("edge-{}-to-{}", gw_id, svc_id);
+                if seen_edges.insert(edge_id.clone()) {
+                    edges.push(GraphEdge {
+                        id: edge_id,
+                        source: gw_id.clone(),
+                        target: svc_id.clone(),
+                        edge_type: EdgeType::Routes,
+                        label: Some(route_name.clone()),
+                    });
+                }
+            }
+        }
     }
 
     // 7. Cross-namespace connections (outbound + inbound)
@@ -960,6 +2366,9 @@ fn build_resource_graph(
                     subtitle: Some(format!("ns: {}", target_ns)),
                     is_group: false,
                     child_count: None,
+                    estimated_monthly_cost: None,
+                    cloud_provider: None,
+                    cloud_service_kind: None,
                 });
             Some(ext_id)
         }
@@ -1042,6 +2451,9 @@ fn build_resource_graph(
                         subtitle: Some(format!("ns: {}", src_ns)),
                         is_group: false,
                         child_count: None,
+                        estimated_monthly_cost: None,
+                        cloud_provider: None,
+                        cloud_service_kind: None,
                     });
                 let target_id = format!("svc-{}-{}", target_ns, target_svc);
                 let edge_id = format!("edge-{}-to-{}", ext_id, target_id);
@@ -1058,10 +2470,185 @@ fn build_resource_graph(
         }
     }
 
-    // 7d. Inbound from NetworkPolicy namespaceSelector (when source namespace is not loaded)
-    for np in network_policies {
+    // 7e. Same-namespace Workload (Pod or 0/0 Deployment) -> Service edges (from env/args)
+    let mut services_by_ns: HashMap<String, HashSet<String>> = HashMap::new();
+    for (ns, svc_name) in &existing_services {
+        services_by_ns
+            .entry(ns.clone())
+            .or_default()
+            .insert(svc_name.to_ascii_lowercase());
+    }
+
+    // A workload that mentions its own Service (e.g. APP_URL) is not a call.
+    let selects_self = |ns: &str, svc: &str, labels: &HashMap<String, String>| {
+        service_by_key
+            .get(&(ns.to_string(), svc.to_string()))
+            .is_some_and(|s| service_matches_pod(s, labels))
+    };
+
+    for pod_ref in &pod_refs {
+        if let Some(svcs_in_ns) = services_by_ns.get(&pod_ref.ns) {
+            for target_svc in extract_same_ns_service_refs_from_pod_spec(
+                pod_ref.spec.as_ref(),
+                &pod_ref.ns,
+                svcs_in_ns,
+                &config_maps,
+            ) {
+                if selects_self(&pod_ref.ns, &target_svc, &pod_ref.labels) {
+                    continue;
+                }
+                let target_id = format!("svc-{}-{}", pod_ref.ns, target_svc);
+                if existing_services.contains(&(pod_ref.ns.clone(), target_svc)) {
+                    let edge_id = format!("edge-{}-to-{}", pod_ref.id, target_id);
+                    if seen_edges.insert(edge_id.clone()) {
+                        edges.push(GraphEdge {
+                            id: edge_id,
+                            source: pod_ref.id.clone(),
+                            target: target_id,
+                            edge_type: EdgeType::ConnectsTo,
+                            label: Some("calls".to_string()),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    for deploy_ref in &deploy_refs {
+        if deploy_ref.has_pods {
+            continue;
+        }
+        if let Some(svcs_in_ns) = services_by_ns.get(&deploy_ref.ns) {
+            for target_svc in extract_same_ns_service_refs_from_pod_spec(
+                deploy_ref.template_spec.as_ref(),
+                &deploy_ref.ns,
+                svcs_in_ns,
+                &config_maps,
+            ) {
+                if selects_self(&deploy_ref.ns, &target_svc, &deploy_ref.template_labels) {
+                    continue;
+                }
+                let target_id = format!("svc-{}-{}", deploy_ref.ns, target_svc);
+                if existing_services.contains(&(deploy_ref.ns.clone(), target_svc)) {
+                    let edge_id = format!("edge-{}-to-{}", deploy_ref.id, target_id);
+                    if seen_edges.insert(edge_id.clone()) {
+                        edges.push(GraphEdge {
+                            id: edge_id,
+                            source: deploy_ref.id.clone(),
+                            target: target_id,
+                            edge_type: EdgeType::ConnectsTo,
+                            label: Some("calls".to_string()),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 7f. Same-namespace NetworkPolicy egress rules (Workload -> target Service / Workload)
+    for np in &network_policies {
         let ns = np.namespace().unwrap_or_default();
-        let source_namespaces = extract_netpol_source_namespaces(&np, &ns);
+        let Some(spec) = np.spec.as_ref() else {
+            continue;
+        };
+        let Some(egress_rules) = spec.egress.as_ref() else {
+            continue;
+        };
+        let src_selector = spec.pod_selector.as_ref();
+
+        let src_pods: Vec<String> = pod_refs
+            .iter()
+            .filter(|p| {
+                p.ns == ns
+                    && src_selector.is_none_or(|sel| label_selector_matches_labels(sel, &p.labels))
+            })
+            .map(|p| p.id.clone())
+            .collect();
+        let src_ids: Vec<String> = if src_pods.is_empty() {
+            deploy_refs
+                .iter()
+                .filter(|d| {
+                    d.ns == ns
+                        && !d.has_pods
+                        && src_selector.is_none_or(|sel| {
+                            label_selector_matches_labels(sel, &d.template_labels)
+                        })
+                })
+                .map(|d| d.id.clone())
+                .collect()
+        } else {
+            src_pods
+        };
+        if src_ids.is_empty() {
+            continue;
+        }
+
+        for rule in egress_rules {
+            let Some(peers) = rule.to.as_ref() else {
+                continue;
+            };
+            for peer in peers {
+                if peer.namespace_selector.is_some() {
+                    continue;
+                }
+                let Some(target_sel) = peer.pod_selector.as_ref() else {
+                    continue;
+                };
+                let dst_pod_ids: HashSet<String> = pod_refs
+                    .iter()
+                    .filter(|p| p.ns == ns && label_selector_matches_labels(target_sel, &p.labels))
+                    .map(|p| p.id.clone())
+                    .collect();
+                let dst_deploy_ids: HashSet<String> = deploy_refs
+                    .iter()
+                    .filter(|d| {
+                        d.ns == ns && label_selector_matches_labels(target_sel, &d.template_labels)
+                    })
+                    .map(|d| d.id.clone())
+                    .collect();
+
+                let mut targets: Vec<String> = service_pods
+                    .iter()
+                    .filter(|(_, pods)| pods.iter().any(|pid| dst_pod_ids.contains(pid)))
+                    .map(|(svc_id, _)| svc_id.clone())
+                    .collect();
+                for (svc_id, deps) in &service_deploys {
+                    if deps.iter().any(|did| dst_deploy_ids.contains(did))
+                        && !targets.contains(svc_id)
+                    {
+                        targets.push(svc_id.clone());
+                    }
+                }
+                if targets.is_empty() {
+                    targets.extend(dst_deploy_ids);
+                    targets.extend(dst_pod_ids);
+                }
+
+                for src_id in &src_ids {
+                    for dst_id in &targets {
+                        if src_id == dst_id {
+                            continue;
+                        }
+                        let edge_id = format!("edge-{}-to-{}", src_id, dst_id);
+                        if seen_edges.insert(edge_id.clone()) {
+                            edges.push(GraphEdge {
+                                id: edge_id,
+                                source: src_id.clone(),
+                                target: dst_id.clone(),
+                                edge_type: EdgeType::ConnectsTo,
+                                label: Some("policy".to_string()),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 7d. Inbound from NetworkPolicy namespaceSelector (when source namespace is not loaded)
+    for np in &network_policies {
+        let ns = np.namespace().unwrap_or_default();
+        let source_namespaces = extract_netpol_source_namespaces(np, &ns);
         if source_namespaces.is_empty() {
             continue;
         }
@@ -1111,6 +2698,9 @@ fn build_resource_graph(
                     subtitle: Some(format!("ns: {}", from_ns)),
                     is_group: false,
                     child_count: None,
+                    estimated_monthly_cost: None,
+                    cloud_provider: None,
+                    cloud_service_kind: None,
                 });
             for target_id in &targets {
                 let edge_id = format!("edge-{}-to-{}", ext_id, target_id);
@@ -1127,17 +2717,37 @@ fn build_resource_graph(
         }
     }
 
-    nodes.extend(external_nodes.into_values());
+    for pvc in pvcs {
+        let ns = pvc.namespace().unwrap_or_default();
+        let cost = estimate_pvc_monthly_cost(&pvc);
+        if cost > 0.0 {
+            *ns_cost.entry(format!("ns-{}", ns)).or_insert(0.0) += cost;
+            total_cost += cost;
+        }
+    }
 
-    // Update child counts for group nodes
+    nodes.extend(external_nodes.into_values());
+    nodes.extend(cloud_nodes.into_values());
+
+    // Update child counts and rolled-up estimated monthly costs for group nodes
     for node in &mut nodes {
         match node.node_type {
             NodeType::Namespace => {
                 let ns_id = format!("ns-{}", node.name);
                 node.child_count = ns_child_count.get(&ns_id).copied();
+                node.estimated_monthly_cost = ns_cost
+                    .get(&ns_id)
+                    .copied()
+                    .filter(|c| *c > 0.0)
+                    .map(round_cents);
             }
             NodeType::Deployment => {
                 node.child_count = deploy_child_count.get(&node.id).copied();
+                node.estimated_monthly_cost = deploy_cost
+                    .get(&node.id)
+                    .copied()
+                    .filter(|c| *c > 0.0)
+                    .map(round_cents);
             }
             _ => {}
         }
@@ -1147,6 +2757,7 @@ fn build_resource_graph(
         nodes,
         edges,
         errors,
+        total_monthly_cost: (total_cost > 0.0).then(|| round_cents(total_cost)),
     }
 }
 
@@ -1192,6 +2803,27 @@ pub async fn generate_resource_graph(
         }
     };
 
+    // ConfigMaps are only read for a namespace-scoped view (they can be large
+    // cluster-wide). Missing RBAC just means no ConfigMap-derived edges.
+    let config_maps_future = async {
+        if namespaces.is_empty() {
+            Vec::new()
+        } else {
+            list_scoped::<ConfigMap>(&client, &namespaces, "ConfigMaps")
+                .await
+                .0
+        }
+    };
+
+    let cluster_nodes_future = async {
+        let node_api: Api<Node> = Api::all(client.clone());
+        tokio::time::timeout(Duration::from_secs(5), list_paginated(&node_api, "Nodes"))
+            .await
+            .ok()
+            .and_then(|res| res.ok())
+            .unwrap_or_default()
+    };
+
     let (
         (ns_list, ns_errors),
         (deployments, deploy_errors),
@@ -1200,7 +2832,14 @@ pub async fn generate_resource_graph(
         (services, svc_errors),
         (ingresses, ing_errors),
         (network_policies, _np_errors),
+        (pvcs, _pvc_errors),
         cluster_external_services,
+        cluster_nodes,
+        gateways,
+        http_routes,
+        (statefulsets, _sts_errors),
+        rollouts,
+        config_maps,
     ) = tokio::join!(
         ns_future,
         list_scoped::<Deployment>(&client, &namespaces, "Deployments"),
@@ -1209,8 +2848,33 @@ pub async fn generate_resource_graph(
         list_scoped::<Service>(&client, &namespaces, "Services"),
         list_scoped::<Ingress>(&client, &namespaces, "Ingresses"),
         list_scoped::<NetworkPolicy>(&client, &namespaces, "NetworkPolicies"),
+        list_scoped::<PersistentVolumeClaim>(&client, &namespaces, "PVCs"),
         cluster_svc_future,
+        cluster_nodes_future,
+        list_dynamic_scoped(
+            &client,
+            "gateway.networking.k8s.io",
+            "v1",
+            "Gateway",
+            &namespaces
+        ),
+        list_dynamic_scoped(
+            &client,
+            "gateway.networking.k8s.io",
+            "v1",
+            "HTTPRoute",
+            &namespaces
+        ),
+        list_scoped::<StatefulSet>(&client, &namespaces, "StatefulSets"),
+        list_dynamic_scoped(&client, "argoproj.io", "v1alpha1", "Rollout", &namespaces),
+        config_maps_future,
     );
+
+    let extra_workloads: Vec<WorkloadInput> = rollouts
+        .iter()
+        .map(|r| workload_from_rollout(r, &deployments))
+        .chain(statefulsets.iter().map(workload_from_statefulset))
+        .collect();
 
     let mut errors = Vec::new();
     errors.extend(ns_errors);
@@ -1220,7 +2884,7 @@ pub async fn generate_resource_graph(
     errors.extend(svc_errors);
     errors.extend(ing_errors);
 
-    let data = build_resource_graph(
+    let data = build_resource_graph_with_extras(
         ns_list,
         deployments,
         replicasets,
@@ -1229,6 +2893,12 @@ pub async fn generate_resource_graph(
         ingresses,
         network_policies,
         cluster_external_services,
+        cluster_nodes,
+        pvcs,
+        gateways,
+        http_routes,
+        extra_workloads,
+        config_maps,
         &namespaces,
         errors,
     );
@@ -1844,7 +3514,8 @@ mod tests {
             }),
         };
 
-        assert_eq!(get_deployment_status(&deployment), NodeStatus::Unknown);
+        // Scaled to zero on purpose: must not render as grey/unknown.
+        assert_eq!(get_deployment_status(&deployment), NodeStatus::Healthy);
     }
 
     #[test]
@@ -1863,6 +3534,9 @@ mod tests {
             subtitle: None,
             is_group: false,
             child_count: None,
+            estimated_monthly_cost: None,
+            cloud_provider: None,
+            cloud_service_kind: None,
         };
 
         let json = serde_json::to_string(&node).unwrap();
@@ -1884,5 +3558,622 @@ mod tests {
         let json = serde_json::to_string(&edge).unwrap();
         assert!(json.contains("\"edge_type\":\"owns\""));
         assert!(json.contains("\"source\":\"deploy-1\""));
+    }
+
+    #[test]
+    fn test_cloud_service_detection_and_cost_estimation() {
+        use k8s_openapi::api::core::v1::{
+            Container, EnvVar, PodSpec, ResourceRequirements, ServicePort, ServiceSpec,
+        };
+        use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
+
+        let mut pod = Pod::default();
+        pod.metadata.name = Some("api-pod".to_string());
+        pod.metadata.namespace = Some("default".to_string());
+        pod.metadata.uid = Some("pod-uid-1".to_string());
+        pod.spec = Some(PodSpec {
+            containers: vec![Container {
+                name: "api".to_string(),
+                env: Some(vec![
+                    EnvVar {
+                        name: "BUCKET_URL".to_string(),
+                        value: Some("s3://my-assets-bucket/uploads".to_string()),
+                        ..Default::default()
+                    },
+                    EnvVar {
+                        name: "DDB_ARN".to_string(),
+                        value: Some("arn:aws:dynamodb:us-east-1:123456789012:table/orders".to_string()),
+                        ..Default::default()
+                    },
+                    EnvVar {
+                        name: "DB_DSN".to_string(),
+                        value: Some("postgres://admin:supersecret@app-db.abc123.us-east-1.rds.amazonaws.com:5432/app".to_string()),
+                        ..Default::default()
+                    },
+                ]),
+                resources: Some(ResourceRequirements {
+                    requests: Some(BTreeMap::from([
+                        ("cpu".to_string(), Quantity("500m".to_string())),
+                        ("memory".to_string(), Quantity("1Gi".to_string())),
+                    ])),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+
+        let mut lb_svc = Service::default();
+        lb_svc.metadata.name = Some("api-lb".to_string());
+        lb_svc.metadata.namespace = Some("default".to_string());
+        lb_svc.metadata.uid = Some("svc-uid-1".to_string());
+        lb_svc.spec = Some(ServiceSpec {
+            type_: Some("LoadBalancer".to_string()),
+            ports: Some(vec![ServicePort {
+                port: 443,
+                ..Default::default()
+            }]),
+            ..Default::default()
+        });
+
+        let graph = build_resource_graph_with_extras(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![pod],
+            vec![lb_svc],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            &["default".to_string()],
+            Vec::new(),
+        );
+
+        let cloud_nodes: Vec<&GraphNode> = graph
+            .nodes
+            .iter()
+            .filter(|n| n.node_type == NodeType::CloudService)
+            .collect();
+        assert_eq!(cloud_nodes.len(), 3);
+        assert!(
+            cloud_nodes
+                .iter()
+                .any(|n| n.cloud_service_kind.as_deref() == Some("S3")
+                    && n.name == "my-assets-bucket")
+        );
+        assert!(cloud_nodes
+            .iter()
+            .any(|n| n.cloud_service_kind.as_deref() == Some("DynamoDB") && n.name == "orders"));
+        let rds = cloud_nodes
+            .iter()
+            .find(|n| n.cloud_service_kind.as_deref() == Some("RDS"))
+            .unwrap();
+        assert_eq!(rds.name, "app-db");
+        // Verify credentials were stripped from subtitle
+        assert!(!rds
+            .subtitle
+            .as_deref()
+            .unwrap_or("")
+            .contains("supersecret"));
+
+        let pod_node = graph
+            .nodes
+            .iter()
+            .find(|n| n.node_type == NodeType::Pod)
+            .unwrap();
+        assert!(pod_node.estimated_monthly_cost.unwrap_or(0.0) > 15.0);
+        assert!(graph.total_monthly_cost.unwrap_or(0.0) > 30.0);
+    }
+
+    #[test]
+    fn test_external_lb_and_gateway_api_tracing() {
+        use k8s_openapi::api::core::v1::{
+            LoadBalancerIngress, LoadBalancerStatus, ServicePort, ServiceSpec,
+        };
+        use k8s_openapi::api::networking::v1::{
+            IngressLoadBalancerIngress, IngressLoadBalancerStatus, IngressSpec, IngressStatus,
+        };
+
+        let mut ingress = Ingress::default();
+        ingress.metadata.name = Some("web-ing".to_string());
+        ingress.metadata.namespace = Some("default".to_string());
+        ingress.metadata.uid = Some("ing-uid-1".to_string());
+        ingress.spec = Some(IngressSpec {
+            ingress_class_name: Some("alb".to_string()),
+            ..Default::default()
+        });
+        ingress.status = Some(IngressStatus {
+            load_balancer: Some(IngressLoadBalancerStatus {
+                ingress: Some(vec![IngressLoadBalancerIngress {
+                    hostname: Some("k8s-default-web-123.us-east-1.elb.amazonaws.com".to_string()),
+                    ..Default::default()
+                }]),
+            }),
+        });
+
+        let mut svc = Service::default();
+        svc.metadata.name = Some("api-svc".to_string());
+        svc.metadata.namespace = Some("default".to_string());
+        svc.metadata.uid = Some("svc-uid-2".to_string());
+        svc.spec = Some(ServiceSpec {
+            type_: Some("LoadBalancer".to_string()),
+            ports: Some(vec![ServicePort {
+                port: 80,
+                ..Default::default()
+            }]),
+            ..Default::default()
+        });
+        svc.status = Some(k8s_openapi::api::core::v1::ServiceStatus {
+            load_balancer: Some(LoadBalancerStatus {
+                ingress: Some(vec![LoadBalancerIngress {
+                    hostname: Some("a1b2c3-nlb.elb.us-east-1.amazonaws.com".to_string()),
+                    ..Default::default()
+                }]),
+            }),
+            ..Default::default()
+        });
+
+        let gw: DynamicObject = serde_json::from_value(serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "Gateway",
+            "metadata": { "name": "prod-gw", "namespace": "default", "uid": "gw-uid-1" },
+            "spec": { "gatewayClassName": "aws-alb" },
+            "status": {
+                "addresses": [{ "type": "Hostname", "value": "gw-lb-999.us-east-1.elb.amazonaws.com" }]
+            }
+        }))
+        .unwrap();
+
+        let route: DynamicObject = serde_json::from_value(serde_json::json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "HTTPRoute",
+            "metadata": { "name": "api-route", "namespace": "default", "uid": "route-uid-1" },
+            "spec": {
+                "parentRefs": [{ "name": "prod-gw" }],
+                "rules": [{ "backendRefs": [{ "name": "api-svc", "port": 80 }] }]
+            }
+        }))
+        .unwrap();
+
+        let graph = build_resource_graph_with_extras(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![svc],
+            vec![ingress],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![gw],
+            vec![route],
+            Vec::new(),
+            Vec::new(),
+            &["default".to_string()],
+            Vec::new(),
+        );
+
+        let lb_nodes: Vec<&GraphNode> = graph
+            .nodes
+            .iter()
+            .filter(|n| n.node_type == NodeType::CloudService)
+            .collect();
+        assert_eq!(lb_nodes.len(), 3);
+        assert!(lb_nodes
+            .iter()
+            .any(|n| n.cloud_service_kind.as_deref() == Some("ALB")));
+        assert!(graph
+            .nodes
+            .iter()
+            .any(|n| n.node_type == NodeType::Gateway && n.name == "prod-gw"));
+        assert!(graph.edges.iter().any(|e| e.source == "gw-default-prod-gw"
+            && e.target == "svc-default-api-svc"
+            && e.label.as_deref() == Some("api-route")));
+    }
+
+    #[test]
+    fn test_scaled_zero_deployment_and_same_ns_service_edges() {
+        use k8s_openapi::api::apps::v1::{DeploymentSpec, DeploymentStatus};
+        use k8s_openapi::api::core::v1::{
+            Container, EnvVar, PodSpec, PodTemplateSpec, ServicePort, ServiceSpec,
+        };
+        use k8s_openapi::api::networking::v1::{
+            NetworkPolicyEgressRule, NetworkPolicyPeer, NetworkPolicySpec,
+        };
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+
+        let make_deploy = |name: &str, envs: Vec<EnvVar>| -> Deployment {
+            Deployment {
+                metadata: ObjectMeta {
+                    name: Some(name.to_string()),
+                    namespace: Some("face-scan-stg".to_string()),
+                    uid: Some(format!("uid-{name}")),
+                    ..Default::default()
+                },
+                spec: Some(DeploymentSpec {
+                    replicas: Some(0),
+                    selector: LabelSelector {
+                        match_labels: Some(BTreeMap::from([("app".to_string(), name.to_string())])),
+                        ..Default::default()
+                    },
+                    template: PodTemplateSpec {
+                        metadata: Some(ObjectMeta {
+                            labels: Some(BTreeMap::from([("app".to_string(), name.to_string())])),
+                            ..Default::default()
+                        }),
+                        spec: Some(PodSpec {
+                            containers: vec![Container {
+                                name: name.to_string(),
+                                env: Some(envs),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }),
+                    },
+                    ..Default::default()
+                }),
+                status: Some(DeploymentStatus {
+                    ready_replicas: Some(0),
+                    ..Default::default()
+                }),
+            }
+        };
+
+        let make_svc = |name: &str| -> Service {
+            Service {
+                metadata: ObjectMeta {
+                    name: Some(name.to_string()),
+                    namespace: Some("face-scan-stg".to_string()),
+                    uid: Some(format!("uid-svc-{name}")),
+                    ..Default::default()
+                },
+                spec: Some(ServiceSpec {
+                    selector: Some(BTreeMap::from([("app".to_string(), name.to_string())])),
+                    ports: Some(vec![ServicePort {
+                        port: 80,
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+        };
+
+        let gw_deploy = make_deploy(
+            "frs-gw",
+            vec![EnvVar {
+                name: "API_URL".to_string(),
+                value: Some("http://frs-api:8080".to_string()),
+                ..Default::default()
+            }],
+        );
+        let api_deploy = make_deploy("frs-api", Vec::new());
+        let inf_deploy = make_deploy("frs-inf-api", Vec::new());
+
+        let np = NetworkPolicy {
+            metadata: ObjectMeta {
+                name: Some("api-to-inf".to_string()),
+                namespace: Some("face-scan-stg".to_string()),
+                ..Default::default()
+            },
+            spec: Some(NetworkPolicySpec {
+                pod_selector: Some(LabelSelector {
+                    match_labels: Some(BTreeMap::from([(
+                        "app".to_string(),
+                        "frs-api".to_string(),
+                    )])),
+                    ..Default::default()
+                }),
+                egress: Some(vec![NetworkPolicyEgressRule {
+                    to: Some(vec![NetworkPolicyPeer {
+                        pod_selector: Some(LabelSelector {
+                            match_labels: Some(BTreeMap::from([(
+                                "app".to_string(),
+                                "frs-inf-api".to_string(),
+                            )])),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+        };
+
+        // A running Pod (not owned by the 0/0 Deployment) that the frs-inf-api
+        // Service also selects: the Service must still link to the 0/0 Deployment.
+        let stray_pod = Pod {
+            metadata: ObjectMeta {
+                name: Some("frs-inf-api-manual".to_string()),
+                namespace: Some("face-scan-stg".to_string()),
+                uid: Some("uid-stray".to_string()),
+                labels: Some(BTreeMap::from([(
+                    "app".to_string(),
+                    "frs-inf-api".to_string(),
+                )])),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let graph = build_resource_graph_with_extras(
+            Vec::new(),
+            vec![gw_deploy, api_deploy, inf_deploy],
+            Vec::new(),
+            vec![stray_pod],
+            vec![
+                make_svc("frs-gw"),
+                make_svc("frs-api"),
+                make_svc("frs-inf-api"),
+            ],
+            Vec::new(),
+            vec![np],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            &["face-scan-stg".to_string()],
+            Vec::new(),
+        );
+
+        // Service -> 0/0 Deployment fallback
+        assert!(graph
+            .edges
+            .iter()
+            .any(|e| e.source == "svc-face-scan-stg-frs-gw"
+                && e.target == "deploy-face-scan-stg-frs-gw"
+                && e.label.as_deref() == Some("0 pods")));
+        // 0/0 Deployment -> same-NS Service via env
+        assert!(graph
+            .edges
+            .iter()
+            .any(|e| e.source == "deploy-face-scan-stg-frs-gw"
+                && e.target == "svc-face-scan-stg-frs-api"
+                && e.label.as_deref() == Some("calls")));
+        // Same-NS NetworkPolicy egress -> target Service
+        assert!(graph
+            .edges
+            .iter()
+            .any(|e| e.source == "deploy-face-scan-stg-frs-api"
+                && e.target == "svc-face-scan-stg-frs-inf-api"
+                && e.label.as_deref() == Some("policy")));
+        // Service matching a running Pod still links to the 0/0 Deployment
+        assert!(graph
+            .edges
+            .iter()
+            .any(|e| e.source == "svc-face-scan-stg-frs-inf-api"
+                && e.target == "deploy-face-scan-stg-frs-inf-api"));
+        // Scaled-to-zero Deployments are not rendered as unknown (grey)
+        for n in graph
+            .nodes
+            .iter()
+            .filter(|n| n.node_type == NodeType::Deployment)
+        {
+            assert_eq!(n.replicas.as_deref(), Some("0/0"));
+            assert_eq!(n.status, NodeStatus::Healthy, "{} should not be grey", n.id);
+        }
+    }
+
+    /// Regression: a namespace that runs only Argo Rollouts + a StatefulSet (no
+    /// Deployments) showed Services with no outgoing edges, and the
+    /// service-to-service calls defined in ConfigMaps were never drawn.
+    #[test]
+    fn test_rollouts_statefulsets_and_configmap_calls() {
+        use k8s_openapi::api::apps::v1::{StatefulSetSpec, StatefulSetStatus};
+        use k8s_openapi::api::core::v1::{Container, ServiceSpec};
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+
+        let ns = "face-scan-stg";
+        let rollout = |name: &str, pod_spec: serde_json::Value| -> DynamicObject {
+            serde_json::from_value(serde_json::json!({
+                "apiVersion": "argoproj.io/v1alpha1",
+                "kind": "Rollout",
+                "metadata": { "name": name, "namespace": ns, "uid": format!("uid-ro-{name}") },
+                "spec": {
+                    "replicas": 0,
+                    "template": {
+                        "metadata": { "labels": { "app.kubernetes.io/name": name } },
+                        "spec": pod_spec
+                    }
+                },
+                "status": {}
+            }))
+            .unwrap()
+        };
+        let svc = |name: &str| Service {
+            metadata: ObjectMeta {
+                name: Some(name.to_string()),
+                namespace: Some(ns.to_string()),
+                ..Default::default()
+            },
+            spec: Some(ServiceSpec {
+                selector: Some(BTreeMap::from([(
+                    "app.kubernetes.io/name".to_string(),
+                    name.to_string(),
+                )])),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let cm = |name: &str, data: &[(&str, &str)]| ConfigMap {
+            metadata: ObjectMeta {
+                name: Some(name.to_string()),
+                namespace: Some(ns.to_string()),
+                ..Default::default()
+            },
+            data: Some(
+                data.iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            ),
+            ..Default::default()
+        };
+
+        let rollouts = [
+            // nginx gateway: calls come from a mounted ConfigMap volume
+            rollout(
+                "frs-gw",
+                serde_json::json!({
+                    "containers": [{ "name": "gw" }],
+                    "volumes": [{ "name": "nginx-conf", "configMap": { "name": "frs-gw" } }]
+                }),
+            ),
+            // API: calls come from envFrom ConfigMap
+            rollout(
+                "frs-api",
+                serde_json::json!({
+                    "containers": [{ "name": "api", "envFrom": [{ "configMapRef": { "name": "frs-api" } }] }]
+                }),
+            ),
+            rollout(
+                "frs-key-api",
+                serde_json::json!({ "containers": [{ "name": "api" }] }),
+            ),
+            rollout(
+                "frs-inf-api",
+                serde_json::json!({ "containers": [{ "name": "api" }] }),
+            ),
+        ];
+        let cache = StatefulSet {
+            metadata: ObjectMeta {
+                name: Some("frs-cache".to_string()),
+                namespace: Some(ns.to_string()),
+                ..Default::default()
+            },
+            spec: Some(StatefulSetSpec {
+                replicas: Some(0),
+                template: PodTemplateSpec {
+                    metadata: Some(ObjectMeta {
+                        labels: Some(BTreeMap::from([(
+                            "app.kubernetes.io/name".to_string(),
+                            "frs-cache".to_string(),
+                        )])),
+                        ..Default::default()
+                    }),
+                    spec: Some(PodSpec {
+                        containers: vec![Container {
+                            name: "redis".to_string(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                },
+                ..Default::default()
+            }),
+            status: Some(StatefulSetStatus::default()),
+        };
+        let workloads: Vec<WorkloadInput> = rollouts
+            .iter()
+            .map(|r| workload_from_rollout(r, &[]))
+            .chain(std::iter::once(workload_from_statefulset(&cache)))
+            .collect();
+
+        let config_maps = vec![
+            cm("frs-gw", &[(
+                "server.conf",
+                "location /api {\n  proxy_pass http://frs-api.face-scan-stg.svc.cluster.local:8080;\n}\n\
+                 location /key { proxy_pass http://frs-key-api.face-scan-stg.svc.cluster.local:8080; }",
+            )]),
+            cm("frs-api", &[
+                ("APP_NAME", "frs-api"),
+                ("INFER_ENDPOINT", "http://frs-inf-api.face-scan-stg.svc.cluster.local:3000"),
+                ("REDIS_ADDR", "frs-cache.face-scan-stg.svc.cluster.local:6379"),
+                ("OTHER_NS", "http://frs-web.other-ns.svc.cluster.local"),
+                ("S3_BUCKET", "sds-frs-face-scan-gkqf3-dev"),
+                ("S3_BUCKET_REGION", "ap-southeast-1"),
+                ("ES_ENDPOINT", "https://vpc-gosearch-dev.ap-southeast-1.es.amazonaws.com"),
+            ]),
+        ];
+
+        let names = [
+            "frs-gw",
+            "frs-api",
+            "frs-key-api",
+            "frs-inf-api",
+            "frs-cache",
+            "frs-web",
+            "api",
+        ];
+        let graph = build_resource_graph_with_extras(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            names.iter().map(|n| svc(n)).collect(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            workloads,
+            config_maps,
+            &[ns.to_string()],
+            Vec::new(),
+        );
+
+        let has_edge = |src: &str, dst: &str| {
+            graph
+                .edges
+                .iter()
+                .any(|e| e.source == src && e.target == dst)
+        };
+        let ro = |n: &str| format!("rollout-{ns}-{n}");
+        let sv = |n: &str| format!("svc-{ns}-{n}");
+
+        // Rollouts / StatefulSets are drawn as workload groups, not grey
+        let gw = graph
+            .nodes
+            .iter()
+            .find(|n| n.id == ro("frs-gw"))
+            .expect("rollout node");
+        assert_eq!(gw.node_type, NodeType::Deployment);
+        assert_eq!(gw.subtitle.as_deref(), Some("Rollout"));
+        assert_eq!(gw.replicas.as_deref(), Some("0/0"));
+        assert_eq!(gw.status, NodeStatus::Healthy);
+        let sts = graph
+            .nodes
+            .iter()
+            .find(|n| n.id == format!("sts-{ns}-frs-cache"))
+            .expect("sts node");
+        assert_eq!(sts.subtitle.as_deref(), Some("StatefulSet"));
+
+        // Service -> 0/0 workload fallback
+        assert!(has_edge(&sv("frs-gw"), &ro("frs-gw")));
+        assert!(has_edge(&sv("frs-cache"), &format!("sts-{ns}-frs-cache")));
+        // Calls from a mounted nginx ConfigMap
+        assert!(has_edge(&ro("frs-gw"), &sv("frs-api")));
+        assert!(has_edge(&ro("frs-gw"), &sv("frs-key-api")));
+        // Calls from envFrom ConfigMap
+        assert!(has_edge(&ro("frs-api"), &sv("frs-inf-api")));
+        assert!(has_edge(&ro("frs-api"), &sv("frs-cache")));
+        // Not a call: own Service, `location /api`, or another namespace
+        assert!(!has_edge(&ro("frs-api"), &sv("frs-api")));
+        assert!(!has_edge(&ro("frs-gw"), &sv("api")));
+        assert!(!has_edge(&ro("frs-api"), &sv("frs-web")));
+
+        // Cloud services from a 0/0 workload's ConfigMap: bare `S3_BUCKET` name
+        // and an OpenSearch endpoint. `S3_BUCKET_REGION` is not a bucket.
+        assert!(has_edge(
+            &ro("frs-api"),
+            "cloud-aws-s3-sds-frs-face-scan-gkqf3-dev"
+        ));
+        assert!(graph
+            .edges
+            .iter()
+            .any(|e| e.source == ro("frs-api") && e.label.as_deref() == Some("OpenSearch")));
+        assert!(!graph.nodes.iter().any(|n| n.name == "ap-southeast-1"));
     }
 }

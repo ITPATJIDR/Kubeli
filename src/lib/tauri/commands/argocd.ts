@@ -1,5 +1,6 @@
 import type {
   ArgoCDApplicationInfo,
+  ArgoCDGraph,
   ArgoCDHistoryEntry,
   ArgoCDOperationState,
 } from "../../types";
@@ -54,6 +55,16 @@ export async function getArgoCDOperationState(
   namespace: string
 ): Promise<ArgoCDOperationState> {
   return invoke<ArgoCDOperationState>("get_argocd_operation_state", {
+    name,
+    namespace,
+  });
+}
+
+export async function getArgoCDApplicationGraph(
+  name: string,
+  namespace: string
+): Promise<ArgoCDGraph> {
+  return invoke<ArgoCDGraph>("get_argocd_application_graph", {
     name,
     namespace,
   });

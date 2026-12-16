@@ -36,6 +36,9 @@ async fn teardown_active_sessions(app: &AppHandle, state: &AppState) {
 
     let shells: State<'_, Arc<crate::commands::shell::ShellSessionManager>> = app.state();
     shells.stop_all(old_client).await;
+
+    let reflector: State<'_, Arc<crate::k8s::ResourceReflectorStore>> = app.state();
+    reflector.stop().await;
 }
 
 /// List all available clusters from kubeconfig
@@ -333,6 +336,9 @@ pub async fn connect_cluster(
                         );
                         // Remove debug pods orphaned by a previous run/crash
                         if let Ok(client) = state.k8s.get_client().await {
+                            let reflector: State<'_, Arc<crate::k8s::ResourceReflectorStore>> =
+                                app.state();
+                            reflector.start(client.clone(), Some(app.clone())).await;
                             crate::commands::shell::sweep_orphaned_debug_pods(client);
                         }
                         // Keep the OIDC token fresh for the lifetime of the connection

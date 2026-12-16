@@ -10,6 +10,7 @@ export * from "./commands/graph";
 export * from "./commands/helm";
 export * from "./commands/flux";
 export * from "./commands/argocd";
+export * from "./commands/argo_workflows";
 export * from "./commands/network";
 export * from "./commands/ai";
 export * from "./commands/mcp";

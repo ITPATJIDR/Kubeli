@@ -1,6 +1,6 @@
 "use client";
 
-import { Fragment, useState, useEffect, useRef, useCallback } from "react";
+import { Fragment, lazy, Suspense, useState, useEffect, useRef, useCallback } from "react";
 import { getErrorMessage } from "@/lib/types/errors";
 import {
   X,
@@ -12,7 +12,9 @@ import {
   FileText,
   ArrowRightLeft,
   ChevronLeft,
+  GitFork,
   History,
+  Loader2,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -43,6 +45,27 @@ import {
   BreadcrumbSeparator,
 } from "@/components/ui/breadcrumb";
 import { ArgoCDHistoryTab } from "./components/ArgoCDHistoryTab";
+
+const ArgoWorkflowGraphView = lazy(() =>
+  import("./components/argo-workflows/ArgoWorkflowGraphView").then((m) => ({
+    default: m.ArgoWorkflowGraphView,
+  }))
+);
+const ArgoWorkflowGraphDialog = lazy(() =>
+  import("./components/argo-workflows/ArgoWorkflowGraphDialog").then((m) => ({
+    default: m.ArgoWorkflowGraphDialog,
+  }))
+);
+const ArgoCDGraphView = lazy(() =>
+  import("./components/argocd/ArgoCDGraphView").then((m) => ({
+    default: m.ArgoCDGraphView,
+  }))
+);
+const ArgoCDGraphDialog = lazy(() =>
+  import("./components/argocd/ArgoCDGraphDialog").then((m) => ({
+    default: m.ArgoCDGraphDialog,
+  }))
+);
 
 export type { ResourceDetailProps, ResourceData } from "./types";
 import type { ResourceDetailProps } from "./types";
@@ -105,6 +128,8 @@ export function ResourceDetail({
   const [isSaving, setIsSaving] = useState(false);
   const [showDeleteDialog, setShowDeleteDialog] = useState(false);
   const [showDiscardOnClose, setShowDiscardOnClose] = useState(false);
+  const [showWorkflowGraphDialog, setShowWorkflowGraphDialog] = useState(false);
+  const [showArgoCDGraphDialog, setShowArgoCDGraphDialog] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const hasChanges =
@@ -335,9 +360,21 @@ export function ResourceDetail({
               </TabsTrigger>
             )}
             {resourceType === "application" && resource.namespace && (
-              <TabsTrigger value="history" className="gap-2">
-                <History className="size-4" />
-                {t("argocd.history")}
+              <>
+                <TabsTrigger value="history" className="gap-2">
+                  <History className="size-4" />
+                  {t("argocd.history")}
+                </TabsTrigger>
+                <TabsTrigger value="graph" className="gap-2">
+                  <GitFork className="size-4" />
+                  {t("argocd.graphTitle")}
+                </TabsTrigger>
+              </>
+            )}
+            {resourceType === "workflow" && resource.namespace && (
+              <TabsTrigger value="graph" className="gap-2">
+                <GitFork className="size-4" />
+                {t("argoWorkflows.graph")}
               </TabsTrigger>
             )}
             {onDelete && (
@@ -439,6 +476,46 @@ export function ResourceDetail({
           </TabsContent>
         )}
 
+        {resourceType === "workflow" && resource.namespace && (
+          <TabsContent value="graph" className="flex-1 overflow-hidden m-0 flex flex-col">
+            <Suspense
+              fallback={
+                <div className="flex items-center justify-center h-full text-muted-foreground gap-2 text-sm">
+                  <Loader2 className="size-4 animate-spin" />
+                  {t("argoWorkflows.loadingGraph")}
+                </div>
+              }
+            >
+              <ArgoWorkflowGraphView
+                name={resource.name}
+                namespace={resource.namespace}
+                onExpandDialog={() => setShowWorkflowGraphDialog(true)}
+                onCloseParent={onClose}
+              />
+            </Suspense>
+          </TabsContent>
+        )}
+
+        {resourceType === "application" && resource.namespace && (
+          <TabsContent value="graph" className="flex-1 overflow-hidden m-0">
+            <Suspense
+              fallback={
+                <div className="flex items-center justify-center h-full text-muted-foreground gap-2 text-sm">
+                  <Loader2 className="size-4 animate-spin" />
+                  {t("common.loading")}
+                </div>
+              }
+            >
+              <ArgoCDGraphView
+                name={resource.name}
+                namespace={resource.namespace}
+                onExpandDialog={() => setShowArgoCDGraphDialog(true)}
+                onCloseParent={onClose}
+              />
+            </Suspense>
+          </TabsContent>
+        )}
+
         {onDelete && (
           <TabsContent value="danger" className="flex-1 overflow-hidden m-0">
             <DangerZoneTab
@@ -464,6 +541,28 @@ export function ResourceDetail({
         resourceType={displayResourceType}
         namespace={resource.namespace}
       />
+
+      {resourceType === "workflow" && resource.namespace && showWorkflowGraphDialog && (
+        <Suspense fallback={null}>
+          <ArgoWorkflowGraphDialog
+            open={showWorkflowGraphDialog}
+            onOpenChange={setShowWorkflowGraphDialog}
+            name={resource.name}
+            namespace={resource.namespace}
+          />
+        </Suspense>
+      )}
+
+      {resourceType === "application" && resource.namespace && showArgoCDGraphDialog && (
+        <Suspense fallback={null}>
+          <ArgoCDGraphDialog
+            open={showArgoCDGraphDialog}
+            onOpenChange={setShowArgoCDGraphDialog}
+            name={resource.name}
+            namespace={resource.namespace}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

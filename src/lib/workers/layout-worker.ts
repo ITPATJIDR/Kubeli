@@ -51,8 +51,10 @@ export function preloadLayoutWorker(): void {
 const NODE_DIMENSIONS: Record<string, { width: number; height: number }> = {
   namespace: { width: 200, height: 60 },
   ingress: { width: 210, height: 76 },
+  gateway: { width: 210, height: 76 },
   service: { width: 210, height: 76 },
   external: { width: 210, height: 84 },
+  cloud_service: { width: 210, height: 76 },
   deployment: { width: 200, height: 60 },
   pod: { width: 205, height: 64 },
 };
@@ -320,17 +322,19 @@ export async function calculateLayout(
 
 function getTracingPartition(
   node: GraphNode,
-  inboundExternalIds: Set<string>
+  inboundLeftIds: Set<string>
 ): string {
   switch (node.node_type) {
-    case "ingress":
-      return "0";
     case "external":
-      return inboundExternalIds.has(node.id) ? "0" : "3";
-    case "service":
+    case "cloud_service":
+      return inboundLeftIds.has(node.id) ? "0" : "4";
+    case "ingress":
+    case "gateway":
       return "1";
-    default:
+    case "service":
       return "2";
+    default:
+      return "3";
   }
 }
 
@@ -363,15 +367,14 @@ async function calculateTracingLayout(
     }
   }
 
-  // External nodes with outgoing edges (and no incoming edges) represent inbound
-  // traffic from another namespace -> place on the left (partition 0).
+  // Inbound External / Cloud LB nodes (outgoing edges only) sit on the far left (partition 0).
   const hasIncoming = new Set(edges.map((e) => e.target));
   const hasOutgoing = new Set(edges.map((e) => e.source));
-  const inboundExternalIds = new Set(
+  const inboundLeftIds = new Set(
     nodes
       .filter(
         (n) =>
-          n.node_type === "external" &&
+          (n.node_type === "external" || n.node_type === "cloud_service") &&
           hasOutgoing.has(n.id) &&
           !hasIncoming.has(n.id)
       )
@@ -379,7 +382,7 @@ async function calculateTracingLayout(
   );
 
   const buildElkNode = (node: GraphNode, includePartition: boolean): ElkNode => {
-    const partition = getTracingPartition(node, inboundExternalIds);
+    const partition = getTracingPartition(node, inboundLeftIds);
     const children = childrenByParent.get(node.id) || [];
 
     if (node.is_group) {
@@ -428,7 +431,10 @@ async function calculateTracingLayout(
   };
 
   const elkChildren: ElkNode[] = topLevelNodes.map((node) =>
-    buildElkNode(node, !isMultiNamespace || node.node_type === "external")
+    buildElkNode(
+      node,
+      !isMultiNamespace || node.node_type === "external" || node.node_type === "cloud_service"
+    )
   );
 
   const elkEdges = edges
@@ -517,8 +523,10 @@ async function calculateTracingLayout(
       return size;
     };
 
-    const columnX = [20, 320, 620, 920];
-    const columnY = [20, 20, 20, 20];
+    // One column per tracing partition: inbound LB/External | Ingress/Gateway |
+    // Service | Workload | outbound External/Cloud.
+    const columnX = [20, 320, 620, 920, 1220];
+    const columnY = [20, 20, 20, 20, 20];
     let multiNsX = 20;
 
     for (const node of topLevelNodes) {
@@ -534,7 +542,7 @@ async function calculateTracingLayout(
         continue;
       }
 
-      const col = Number(getTracingPartition(node, inboundExternalIds));
+      const col = Number(getTracingPartition(node, inboundLeftIds));
       const x = columnX[col] ?? 620;
       const y = columnY[col] ?? 20;
       positions.set(node.id, { x, y });
@@ -548,5 +556,69 @@ async function calculateTracingLayout(
       }
     }
     return { positions, sizes };
+  }
+}
+
+export interface WorkflowDagLayoutNode {
+  id: string;
+}
+
+export interface WorkflowDagLayoutEdge {
+  id: string;
+  source: string;
+  target: string;
+}
+
+export const WORKFLOW_NODE_WIDTH = 240;
+export const WORKFLOW_NODE_HEIGHT = 86;
+
+/**
+ * Lays out an Argo Workflow DAG/Steps graph using the shared ELK Web Worker.
+ */
+export async function calculateWorkflowDagLayout(
+  nodes: WorkflowDagLayoutNode[],
+  edges: WorkflowDagLayoutEdge[],
+  direction: "RIGHT" | "DOWN" = "RIGHT"
+): Promise<Map<string, { x: number; y: number }>> {
+  const positions = new Map<string, { x: number; y: number }>();
+  if (nodes.length === 0) return positions;
+
+  try {
+    const elk = await getElk();
+    const elkGraph: ElkNode = {
+      id: "workflow-root",
+      layoutOptions: {
+        "elk.algorithm": "layered",
+        "elk.direction": direction,
+        "elk.spacing.nodeNode": "32",
+        "elk.layered.spacing.nodeNodeBetweenLayers": "64",
+        "elk.layered.nodePlacement.strategy": "NETWORK_SIMPLEX",
+      },
+      children: nodes.map((n) => ({
+        id: n.id,
+        width: WORKFLOW_NODE_WIDTH,
+        height: WORKFLOW_NODE_HEIGHT,
+      })),
+      edges: edges.map((e) => ({
+        id: e.id,
+        sources: [e.source],
+        targets: [e.target],
+      })),
+    };
+
+    const layouted = await elk.layout(elkGraph);
+    for (const child of layouted.children ?? []) {
+      positions.set(child.id, { x: child.x ?? 0, y: child.y ?? 0 });
+    }
+    return positions;
+  } catch {
+    // Simple deterministic grid fallback if ELK fails.
+    nodes.forEach((node, idx) => {
+      positions.set(node.id, {
+        x: (idx % 4) * (WORKFLOW_NODE_WIDTH + 48),
+        y: Math.floor(idx / 4) * (WORKFLOW_NODE_HEIGHT + 36),
+      });
+    });
+    return positions;
   }
 }

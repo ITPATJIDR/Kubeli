@@ -85,7 +85,16 @@ const listeners = new Map<string, UnlistenFn>();
 const startingStreams = new Set<string>();
 const pendingLogs = new Map<string, LogEntry[]>();
 const flushTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const loadingGraceTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const podWatchers = new Map<string, () => void>();
+
+function clearLoadingGraceTimer(tabId: string) {
+  const timer = loadingGraceTimers.get(tabId);
+  if (timer) {
+    clearTimeout(timer);
+    loadingGraceTimers.delete(tabId);
+  }
+}
 
 const podWatchInfo = new Map<string, PodWatchInfo>();
 
@@ -191,7 +200,7 @@ function flushPending(tabId: string, set: (fn: (s: LogStoreState) => Partial<Log
     }
 
     return {
-      logTabs: { ...s.logTabs, [tabId]: { ...tab, logs: nextLogs } },
+      logTabs: { ...s.logTabs, [tabId]: { ...tab, logs: nextLogs, isLoading: false } },
     };
   });
 }
@@ -215,7 +224,10 @@ export const useLogStore = create<LogStoreState>((set, get) => ({
     if (get().logTabs[tabId]) return;
 
     set((s) => ({
-      logTabs: { ...s.logTabs, [tabId]: defaultLogTabState() },
+      logTabs: {
+        ...s.logTabs,
+        [tabId]: { ...defaultLogTabState(), isLoading: true },
+      },
     }));
 
     try {
@@ -227,7 +239,12 @@ export const useLogStore = create<LogStoreState>((set, get) => ({
         return {
           logTabs: {
             ...s.logTabs,
-            [tabId]: { ...tab, containers: containerList, selectedContainer: selected },
+            [tabId]: {
+              ...tab,
+              containers: containerList,
+              selectedContainer: selected,
+              isLoading: false,
+            },
           },
         };
       });
@@ -240,12 +257,22 @@ export const useLogStore = create<LogStoreState>((set, get) => ({
           return {
             logTabs: {
               ...s.logTabs,
-              [tabId]: { ...tab, error: toKubeliError(e) },
+              [tabId]: { ...tab, error: toKubeliError(e), isLoading: false },
             },
           };
         });
         return;
       }
+      set((s) => {
+        const tab = s.logTabs[tabId];
+        if (!tab) return {};
+        return {
+          logTabs: {
+            ...s.logTabs,
+            [tabId]: { ...tab, isLoading: false },
+          },
+        };
+      });
     }
 
     // Watch pod existence (Deleted event flags the tab)
@@ -303,7 +330,14 @@ export const useLogStore = create<LogStoreState>((set, get) => ({
     set((s) => ({
       logTabs: {
         ...s.logTabs,
-        [tabId]: { ...s.logTabs[tabId], streamId, error: null, ended: null, waiting: null },
+        [tabId]: {
+          ...s.logTabs[tabId],
+          streamId,
+          isLoading: s.logTabs[tabId].logs.length === 0,
+          error: null,
+          ended: null,
+          waiting: null,
+        },
       },
     }));
 
@@ -339,6 +373,7 @@ export const useLogStore = create<LogStoreState>((set, get) => ({
             break;
           }
           case "Error":
+            clearLoadingGraceTimer(tabId);
             flushPending(tabId, set);
             set((s) => {
               const t = s.logTabs[tabId];
@@ -346,12 +381,13 @@ export const useLogStore = create<LogStoreState>((set, get) => ({
               return {
                 logTabs: {
                   ...s.logTabs,
-                  [tabId]: { ...t, error: logEvent.data, isStreaming: false },
+                  [tabId]: { ...t, error: logEvent.data, isStreaming: false, isLoading: false },
                 },
               };
             });
             break;
           case "Ended":
+            clearLoadingGraceTimer(tabId);
             flushPending(tabId, set);
             set((s) => {
               const t = s.logTabs[tabId];
@@ -362,6 +398,7 @@ export const useLogStore = create<LogStoreState>((set, get) => ({
                   [tabId]: {
                     ...t,
                     isStreaming: false,
+                    isLoading: false,
                     ended: { reason: logEvent.data.reason },
                   },
                 },
@@ -379,8 +416,26 @@ export const useLogStore = create<LogStoreState>((set, get) => ({
                 },
               };
             });
+            clearLoadingGraceTimer(tabId);
+            loadingGraceTimers.set(
+              tabId,
+              setTimeout(() => {
+                loadingGraceTimers.delete(tabId);
+                set((s) => {
+                  const t = s.logTabs[tabId];
+                  if (!t || !t.isLoading) return {};
+                  return {
+                    logTabs: {
+                      ...s.logTabs,
+                      [tabId]: { ...t, isLoading: false },
+                    },
+                  };
+                });
+              }, 1200)
+            );
             break;
           case "Stopped":
+            clearLoadingGraceTimer(tabId);
             flushPending(tabId, set);
             set((s) => {
               const t = s.logTabs[tabId];
@@ -388,7 +443,13 @@ export const useLogStore = create<LogStoreState>((set, get) => ({
               return {
                 logTabs: {
                   ...s.logTabs,
-                  [tabId]: { ...t, isStreaming: false, streamId: null, waiting: null },
+                  [tabId]: {
+                    ...t,
+                    isStreaming: false,
+                    isLoading: false,
+                    streamId: null,
+                    waiting: null,
+                  },
                 },
               };
             });

@@ -397,10 +397,12 @@ function buildNodes(
     const order = {
       namespace: 0,
       ingress: 1,
+      gateway: 1,
       service: 2,
       deployment: 3,
       pod: 4,
       external: 5,
+      cloud_service: 6,
     };
     return (
       (order[a.node_type as keyof typeof order] ?? 6) -
@@ -431,6 +433,9 @@ function buildNodes(
       node.replicas ?? "",
       node.subtitle ?? "",
       node.child_count ?? "",
+      node.estimated_monthly_cost ?? "",
+      node.cloud_provider ?? "",
+      node.cloud_service_kind ?? "",
       node.is_group,
       node.position.x,
       node.position.y,
@@ -460,6 +465,8 @@ function buildNodes(
         status: node.status,
         childCount: node.child_count,
         replicas: node.replicas,
+        subtitle: node.subtitle,
+        estimatedMonthlyCost: node.estimated_monthly_cost,
         isHighlighted,
         isSelected,
         isTraced,
@@ -475,6 +482,9 @@ function buildNodes(
         readyStatus: node.ready_status,
         replicas: node.replicas,
         subtitle: node.subtitle,
+        estimatedMonthlyCost: node.estimated_monthly_cost,
+        cloudProvider: node.cloud_provider,
+        cloudServiceKind: node.cloud_service_kind,
         isHighlighted,
         isSelected,
         isTraced,
@@ -520,23 +530,34 @@ function buildEdges(
       const isTraced = isTraceActive && tracedEdgeIds.has(edge.id);
       const isRoutes = edge.edge_type === "routes";
       const isCrossNs = edge.edge_type === "cross_namespace";
+      const isConnectsTo = edge.edge_type === "connects_to";
       const activeColor = isCrossNs
         ? "#f59e0b"
-        : isRoutes
-          ? "#3b82f6"
-          : "#10b981";
+        : isConnectsTo
+          ? "#0ea5e9"
+          : isRoutes
+            ? "#3b82f6"
+            : "#10b981";
       const idleColor = isCrossNs
         ? "#f59e0b"
-        : isRoutes
-          ? "#60a5fa"
-          : "#64748b";
+        : isConnectsTo
+          ? "#38bdf8"
+          : isRoutes
+            ? "#60a5fa"
+            : "#64748b";
       const strokeColor = isTraced ? activeColor : idleColor;
 
-      const opacity = !isTraceActive ? (isCrossNs ? 0.85 : 0.65) : isTraced ? 1 : 0.12;
-      const strokeWidth = isTraced ? 2.5 : isCrossNs ? 2 : 1.5;
+      const opacity = !isTraceActive
+        ? isCrossNs || isConnectsTo
+          ? 0.85
+          : 0.65
+        : isTraced
+          ? 1
+          : 0.12;
+      const strokeWidth = isTraced ? 2.5 : isCrossNs || isConnectsTo ? 2 : 1.5;
       const showLabel =
         edge.label &&
-        ((!isTraceActive && (isRoutes || isCrossNs)) || isTraced);
+        ((!isTraceActive && (isRoutes || isCrossNs || isConnectsTo)) || isTraced);
 
       return {
         id: edge.id,
@@ -548,7 +569,13 @@ function buildEdges(
         labelStyle: {
           fontSize: 11,
           fontWeight: 500,
-          fill: isCrossNs ? "#d97706" : isTraced ? activeColor : "#94a3b8",
+          fill: isCrossNs
+            ? "#d97706"
+            : isConnectsTo
+              ? "#0284c7"
+              : isTraced
+                ? activeColor
+                : "#94a3b8",
         },
         labelBgStyle: {
           fill: "var(--card)",
@@ -565,11 +592,11 @@ function buildEdges(
         style: {
           stroke: strokeColor,
           strokeWidth,
-          ...(isCrossNs ? { strokeDasharray: "6 4" } : {}),
+          ...(isCrossNs || isConnectsTo ? { strokeDasharray: "6 4" } : {}),
           opacity,
           transition: "opacity 150ms ease, stroke-width 150ms ease",
         },
-        zIndex: isTraced ? 10 : isCrossNs ? 5 : 0,
+        zIndex: isTraced ? 10 : isCrossNs || isConnectsTo ? 5 : 0,
       };
     });
 }

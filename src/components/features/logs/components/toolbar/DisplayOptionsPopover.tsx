@@ -1,6 +1,6 @@
 "use client";
 
-import { SlidersHorizontal, WrapText, Palette, Terminal } from "lucide-react";
+import { SlidersHorizontal, WrapText, Palette, Terminal, CopyMinus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
@@ -14,6 +14,7 @@ export interface DisplayOptionsLabels {
   lineWrap: string;
   logColoring: string;
   ansiColors: string;
+  removeDuplicates?: string;
   timestamp: string;
   timestampOff: string;
   timestampUtc: string;
@@ -27,6 +28,8 @@ interface DisplayOptionsPopoverProps {
   onLogColoringChange: (checked: boolean) => void;
   ansiColors: boolean;
   onAnsiColorsChange: (checked: boolean) => void;
+  removeDuplicates?: boolean;
+  onRemoveDuplicatesChange?: (checked: boolean) => void;
   timestampMode: TimestampMode;
   onTimestampModeChange: (mode: TimestampMode) => void;
   labels: DisplayOptionsLabels;
@@ -41,6 +44,8 @@ export function DisplayOptionsPopover({
   onLogColoringChange,
   ansiColors,
   onAnsiColorsChange,
+  removeDuplicates = false,
+  onRemoveDuplicatesChange,
   timestampMode,
   onTimestampModeChange,
   labels,
@@ -105,6 +110,20 @@ export function DisplayOptionsPopover({
               {labels.ansiColors}
             </Label>
           </div>
+          {onRemoveDuplicatesChange && (
+            <div className="flex items-center gap-2">
+              <Checkbox
+                id="remove-duplicates"
+                checked={removeDuplicates}
+                onCheckedChange={(checked) => onRemoveDuplicatesChange(checked as boolean)}
+                className="size-4"
+              />
+              <Label htmlFor="remove-duplicates" className="text-xs cursor-pointer flex items-center gap-1.5 text-foreground">
+                <CopyMinus className="size-3.5 text-muted-foreground" />
+                {labels.removeDuplicates ?? "Remove Duplicates"}
+              </Label>
+            </div>
+          )}
         </div>
 
         {/* Divider */}

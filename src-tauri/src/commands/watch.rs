@@ -114,7 +114,7 @@ fn btree_to_hashmap(
     btree.map(|b| b.into_iter().collect()).unwrap_or_default()
 }
 
-fn pod_to_info(pod: Pod) -> PodInfo {
+pub(crate) fn pod_to_info(pod: Pod) -> PodInfo {
     let metadata = pod.metadata;
     let spec = pod.spec.unwrap_or_default();
     let status = pod.status.unwrap_or_default();

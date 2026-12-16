@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useClusterStore } from "../../stores/cluster-store";
 import { useAppActive } from "../useAppActive";
-import { useResourceCacheStore } from "../../stores/resource-cache-store";
+import { DEFAULT_STALE_TIME_MS, useResourceCacheStore } from "../../stores/resource-cache-store";
 import { type KubeliError, toKubeliError, getErrorMessage } from "../../types/errors";
 import { pSettledWithLimit, MAX_CONCURRENT_NS_REQUESTS } from "./utils";
 import type { UseK8sResourcesOptions, UseK8sResourcesReturn } from "./types";
@@ -18,6 +18,7 @@ export function useOptionalNamespaceResource<T>(
   options: UseK8sResourcesOptions = {}
 ): UseK8sResourcesReturn<T> {
   const isConnected = useClusterStore((s) => s.isConnected);
+  const clusterContext = useClusterStore((s) => s.currentCluster?.context ?? "");
   const active = useAppActive();
   const selectedNamespaces = useClusterStore((s) => s.selectedNamespaces);
   const namespaceSource = useClusterStore((s) => s.namespaceSource);
@@ -27,7 +28,11 @@ export function useOptionalNamespaceResource<T>(
   const namespace = options.namespace ?? (selectedNamespaces.length === 1 ? selectedNamespaces[0] : "");
   const getCache = useResourceCacheStore((s) => s.getCache);
   const setCache = useResourceCacheStore((s) => s.setCache);
+  const hydrateFromDisk = useResourceCacheStore((s) => s.hydrateFromDisk);
+  const isStale = useResourceCacheStore((s) => s.isStale);
+  const staleTimeMs = options.staleTimeMs ?? DEFAULT_STALE_TIME_MS;
   const cacheKey = `${displayName}:${options.namespace ?? (isConfiguredAllNs ? `configured:${configuredNamespaces.slice().sort().join(",")}` : isMultiNs ? selectedNamespaces.slice().sort().join(",") : namespace)}`;
+  const wasActiveRef = useRef(active);
 
   const [data, setData] = useState<T[]>(() => getCache<T>(cacheKey));
   const [isLoading, setIsLoading] = useState(false);
@@ -39,7 +44,9 @@ export function useOptionalNamespaceResource<T>(
   const refresh = useCallback(async () => {
     if (!isConnected) return;
     const seq = ++refreshSeq.current;
-    setIsLoading(true);
+    if (getCache<T>(cacheKey).length === 0) {
+      setIsLoading(true);
+    }
     setError(null);
     try {
       let result: T[];
@@ -86,7 +93,10 @@ export function useOptionalNamespaceResource<T>(
       // A newer refresh superseded this one - drop the stale result
       if (seq !== refreshSeq.current) return;
       setData(result);
-      setCache(cacheKey, result);
+      setCache(cacheKey, result, {
+        context: clusterContext,
+        resourceName: displayName,
+      });
     } catch (e) {
       if (seq !== refreshSeq.current) return;
       setError(toKubeliError(e));
@@ -95,19 +105,49 @@ export function useOptionalNamespaceResource<T>(
         setIsLoading(false);
       }
     }
-  }, [isConnected, namespace, isMultiNs, isConfiguredAllNs, configuredNamespaces, selectedNamespaces, listFn, displayName, cacheKey, setCache]);
+  }, [isConnected, namespace, isMultiNs, isConfiguredAllNs, configuredNamespaces, selectedNamespaces, listFn, displayName, cacheKey, setCache, getCache, clusterContext]);
 
   // Reset data from cache when cache key changes (e.g. namespace switch)
   useEffect(() => {
     setData(getCache<T>(cacheKey));
   }, [cacheKey, getCache]);
 
-  // Initial fetch, repeated once when the app comes back from idle
+  // Hydrate from SQLite disk cache on cold start, then fetch if stale or resumed.
   useEffect(() => {
-    if (isConnected && active) {
+    const resumedFromIdle = !wasActiveRef.current && active;
+    wasActiveRef.current = active;
+    if (!isConnected || !active) return;
+
+    let cancelled = false;
+    const hasMemory = getCache<T>(cacheKey).length > 0;
+
+    if (!hasMemory && clusterContext) {
+      const seqAtHydrate = refreshSeq.current;
+      void hydrateFromDisk<T>(clusterContext, cacheKey, displayName).then((entry) => {
+        if (cancelled || !entry || seqAtHydrate !== refreshSeq.current) return;
+        setData(entry.data);
+      });
+    }
+
+    if (resumedFromIdle || isStale(cacheKey, staleTimeMs)) {
       refresh();
     }
-  }, [isConnected, active, refresh]);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    isConnected,
+    active,
+    cacheKey,
+    staleTimeMs,
+    isStale,
+    refresh,
+    getCache,
+    hydrateFromDisk,
+    clusterContext,
+    displayName,
+  ]);
 
   useEffect(() => {
     if (!options.autoRefresh || !isConnected || !active) return;

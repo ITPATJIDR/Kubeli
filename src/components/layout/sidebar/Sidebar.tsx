@@ -12,6 +12,7 @@ import { ClusterIcon } from "@/components/ui/cluster-icon";
 import { useUIStore } from "@/lib/stores/ui-store";
 import { usePortForward } from "@/lib/hooks/usePortForward";
 import { useCRDs } from "@/lib/hooks/useK8sResources";
+import { useGitOpsCapabilities } from "@/lib/hooks/useGitOpsCapabilities";
 import { useFavoritesStore } from "@/lib/stores/favorites-store";
 import { groupCustomResources } from "@/lib/custom-resources";
 import {
@@ -105,7 +106,8 @@ export function Sidebar({
     toggleNavFavorite,
   } = useSidebarUiState();
   const { data: crds } = useCRDs();
-  const navigationSections = useNavigationSections(crds);
+  const gitops = useGitOpsCapabilities();
+  const navigationSections = useNavigationSections(crds, gitops);
   const customResourceGroups = useMemo(() => groupCustomResources(crds), [crds]);
   const { modKeySymbol } = usePlatform();
   const sidebarRef = useRef<HTMLElement>(null);

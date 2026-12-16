@@ -13,6 +13,9 @@ export interface GroupNodeData {
   status: GraphNodeStatus;
   childCount?: number | null;
   replicas?: string | null;
+  /** Workload kind when not a plain Deployment, e.g. "Rollout" or "StatefulSet". */
+  subtitle?: string | null;
+  estimatedMonthlyCost?: number | null;
   isHighlighted?: boolean;
   isSelected?: boolean;
   isTraced?: boolean;
@@ -38,6 +41,8 @@ function GroupNodeComponent({ data }: GroupNodeProps) {
     status,
     childCount,
     replicas,
+    subtitle,
+    estimatedMonthlyCost,
     isHighlighted,
     isSelected,
     isTraced,
@@ -46,7 +51,8 @@ function GroupNodeComponent({ data }: GroupNodeProps) {
   const statusColor = statusColors[status];
   const namespaceColor = getNamespaceColor(namespace);
 
-  // Namespace nodes get colored border, deployment nodes get lighter tint
+  // Namespace nodes get colored border, deployment nodes get lighter tint.
+  // Scaled-to-zero (0/0) deployments keep full opacity so their links stay readable.
   const isNamespace = nodeType === "namespace";
 
   return (
@@ -83,6 +89,11 @@ function GroupNodeComponent({ data }: GroupNodeProps) {
             {/* Status indicator (smaller, overlaid) */}
             <span className={cn("size-1.5 rounded-full shrink-0 -ml-2.5 mt-1.5", statusColor)} />
             <span className="truncate max-w-[160px]">{name}</span>
+            {subtitle && !isNamespace && (
+              <span className="rounded bg-background/60 px-1 text-[10px] font-normal uppercase tracking-wide text-muted-foreground">
+                {subtitle}
+              </span>
+            )}
             {replicas ? (
               <span className="text-xs text-muted-foreground tabular-nums">
                 {replicas}
@@ -95,6 +106,11 @@ function GroupNodeComponent({ data }: GroupNodeProps) {
                   ({childCount})
                 </span>
               )
+            )}
+            {estimatedMonthlyCost != null && estimatedMonthlyCost > 0 && (
+              <span className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400 tabular-nums">
+                ~${estimatedMonthlyCost.toFixed(2)}/mo
+              </span>
             )}
           </div>
         </div>

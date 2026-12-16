@@ -1,3 +1,4 @@
+pub mod argo_workflows;
 pub mod argocd;
 pub mod certificates;
 pub mod cluster_settings;

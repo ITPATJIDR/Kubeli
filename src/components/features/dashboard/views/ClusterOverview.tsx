@@ -1,9 +1,10 @@
 "use client";
 
 import { useTranslations } from "next-intl";
-import { Cpu, HardDrive, Info } from "lucide-react";
+import { Cpu, DollarSign, HardDrive, Info } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { useClusterStore } from "@/lib/stores/cluster-store";
+import { estimateClusterCost } from "@/lib/utils/cost";
 import {
   usePods,
   useDeployments,
@@ -40,6 +41,7 @@ export function ClusterOverview() {
   const failedPods = pods.filter((p) => p.phase === "Failed").length;
 
   const readyNodes = nodes.filter((n) => n.status === "Ready").length;
+  const costEstimate = estimateClusterCost(nodes, services);
 
   return (
     <div className="@container h-full overflow-auto p-4 @2xl:p-6">
@@ -132,6 +134,43 @@ export function ClusterOverview() {
               <p className="text-xs text-muted-foreground">
                 {t("metrics.metricsNotAvailableHint")}
               </p>
+            </div>
+          </CardContent>
+        </Card>
+      )}
+
+      {/* Estimated Monthly Cost inside Metrics section */}
+      {(nodes.length > 0 || services.length > 0) && (
+        <Card className="mb-6 @2xl:mb-8">
+          <CardHeader className="pb-2">
+            <CardTitle className="flex items-center justify-between text-base">
+              <span className="flex items-center gap-2">
+                <DollarSign className="size-4 text-emerald-500" />
+                Est. Monthly Cost
+              </span>
+              <span className="text-lg font-bold text-emerald-600 dark:text-emerald-400 tabular-nums">
+                ~${costEstimate.totalMonthlyUsd.toFixed(2)}/mo
+              </span>
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="grid grid-cols-1 @lg:grid-cols-3 gap-3 text-xs text-muted-foreground">
+            <div className="flex items-center justify-between rounded-md bg-muted/40 px-3 py-2">
+              <span>Nodes ({costEstimate.nodeCount})</span>
+              <span className="font-medium text-foreground tabular-nums">
+                ~${costEstimate.nodesMonthlyUsd.toFixed(2)}/mo
+              </span>
+            </div>
+            <div className="flex items-center justify-between rounded-md bg-muted/40 px-3 py-2">
+              <span>Workload Requests</span>
+              <span className="font-medium text-foreground tabular-nums">
+                ~${costEstimate.requestedWorkloadsMonthlyUsd.toFixed(2)}/mo
+              </span>
+            </div>
+            <div className="flex items-center justify-between rounded-md bg-muted/40 px-3 py-2">
+              <span>LoadBalancers ({costEstimate.loadBalancerCount})</span>
+              <span className="font-medium text-foreground tabular-nums">
+                ~${costEstimate.loadBalancersMonthlyUsd.toFixed(2)}/mo
+              </span>
             </div>
           </CardContent>
         </Card>

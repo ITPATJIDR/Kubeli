@@ -1,4 +1,4 @@
-import { calculateLayout } from "../layout-worker";
+import { calculateLayout, calculateWorkflowDagLayout } from "../layout-worker";
 import type { GraphNode } from "../../types";
 
 const node = (
@@ -102,5 +102,74 @@ describe("calculateLayout", () => {
     const { positions } = await calculateLayout(nodes, edges);
     expect(positions.get("ext-in")!.x).toBeLessThan(positions.get("svc-1")!.x);
     expect(positions.get("pod-1")!.x).toBeLessThan(positions.get("ext-out")!.x);
+  });
+
+  // Regression: the ALB / External LB node used to land to the right of the
+  // Ingress, so its edge pointed backwards. It must sit left of every column.
+  const lbEdges = [
+    { id: "e-lb", source: "cloud-lb-alb", target: "ing-1", edge_type: "routes" as const, label: "ingress" },
+    { id: "e-ing", source: "ing-1", target: "svc-1", edge_type: "routes" as const, label: "/" },
+    { id: "e-svc", source: "svc-1", target: "deploy-1", edge_type: "selects" as const, label: "0 pods" },
+    { id: "e-s3", source: "deploy-1", target: "cloud-aws-s3-b", edge_type: "connects_to" as const, label: "S3" },
+  ];
+
+  it("places the external LB left of the Ingress in single-namespace tracing", async () => {
+    const nodes = [
+      node("cloud-aws-s3-b", "cloud_service", null),
+      node("deploy-1", "deployment", null, true),
+      node("svc-1", "service", null),
+      node("ing-1", "ingress", null),
+      node("cloud-lb-alb", "cloud_service", null),
+    ];
+    const { positions } = await calculateLayout(nodes, lbEdges);
+    const x = (id: string) => positions.get(id)!.x;
+    expect(x("cloud-lb-alb")).toBeLessThan(x("ing-1"));
+    expect(x("ing-1")).toBeLessThan(x("svc-1"));
+    expect(x("svc-1")).toBeLessThan(x("deploy-1"));
+    expect(x("deploy-1")).toBeLessThan(x("cloud-aws-s3-b"));
+  });
+
+  it("places the external LB left of the namespace group in multi-namespace tracing", async () => {
+    const nodes = [
+      node("ns-a", "namespace", null, true),
+      node("ns-b", "namespace", null, true),
+      node("cloud-aws-s3-b", "cloud_service", null),
+      node("deploy-1", "deployment", "ns-a", true),
+      node("svc-1", "service", "ns-a"),
+      node("ing-1", "ingress", "ns-a"),
+      node("svc-b", "service", "ns-b"),
+      node("cloud-lb-alb", "cloud_service", null),
+    ];
+    const { positions } = await calculateLayout(nodes, lbEdges);
+    const absX = (id: string) => {
+      const parent = nodes.find((n) => n.id === id)!.parent_id;
+      return positions.get(id)!.x + (parent ? positions.get(parent)!.x : 0);
+    };
+    expect(absX("cloud-lb-alb")).toBeLessThan(absX("ing-1"));
+    expect(absX("cloud-lb-alb")).toBeLessThan(absX("ns-a"));
+    expect(absX("ing-1")).toBeLessThan(absX("svc-1"));
+    expect(absX("svc-1")).toBeLessThan(absX("deploy-1"));
+  });
+});
+
+describe("calculateWorkflowDagLayout", () => {
+  it("lays out multi-step DAG nodes left-to-right without stacking at origin", async () => {
+    const nodes = [
+      { id: "wf" },
+      { id: "extract" },
+      { id: "transform" },
+      { id: "load" },
+    ];
+    const edges = [
+      { id: "wf->extract", source: "wf", target: "extract" },
+      { id: "extract->transform", source: "extract", target: "transform" },
+      { id: "transform->load", source: "transform", target: "load" },
+    ];
+
+    const positions = await calculateWorkflowDagLayout(nodes, edges, "RIGHT");
+    expect(positions.size).toBe(4);
+    expect(positions.get("wf")!.x).toBeLessThan(positions.get("extract")!.x);
+    expect(positions.get("extract")!.x).toBeLessThan(positions.get("transform")!.x);
+    expect(positions.get("transform")!.x).toBeLessThan(positions.get("load")!.x);
   });
 });

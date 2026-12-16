@@ -1,5 +1,10 @@
 import { renderHook } from "@testing-library/react";
-import { useNavigationSections, hasFluxCRDs, hasArgoCDCRDs } from "../navigation";
+import {
+  useNavigationSections,
+  hasFluxCRDs,
+  hasArgoCDCRDs,
+  hasArgoWorkflowCRDs,
+} from "../navigation";
 import type { CRDInfo } from "@/lib/types";
 
 jest.mock("next-intl", () => ({
@@ -24,6 +29,7 @@ const crd = (group: string, kind: string): CRDInfo => ({
 
 const flux = crd("kustomize.toolkit.fluxcd.io", "Kustomization");
 const argo = crd("argoproj.io", "Application");
+const argoWorkflow = crd("argoproj.io", "Workflow");
 const other = crd("cert-manager.io", "Certificate");
 
 const gitopsItems = (crds?: CRDInfo[]) => {
@@ -47,13 +53,27 @@ describe("useNavigationSections GitOps section", () => {
     expect(gitopsItems(undefined).ids).toEqual(["helm-releases"]);
   });
 
-  it("adds Flux and ArgoCD when their CRDs exist", () => {
+  it("adds Flux, ArgoCD, and Argo Workflows when their CRDs exist", () => {
     expect(gitopsItems([flux]).ids).toEqual(["helm-releases", "flux-kustomizations"]);
     expect(gitopsItems([argo]).ids).toEqual(["helm-releases", "argocd-applications"]);
-    expect(gitopsItems([other, flux, argo]).ids).toEqual([
+    expect(gitopsItems([argoWorkflow]).ids).toEqual(["helm-releases", "argo-workflows"]);
+    expect(gitopsItems([other, flux, argo, argoWorkflow]).ids).toEqual([
       "helm-releases",
       "flux-kustomizations",
       "argocd-applications",
+      "argo-workflows",
+    ]);
+  });
+  it("shows GitOps items from lightweight API discovery even before CRDs load", () => {
+    const { result } = renderHook(() =>
+      useNavigationSections([], { flux: true, argocd: true, argo_workflows: true })
+    );
+    const gitops = result.current.find((s) => s.id === "gitops");
+    expect(gitops?.items.map((i) => i.id)).toEqual([
+      "helm-releases",
+      "flux-kustomizations",
+      "argocd-applications",
+      "argo-workflows",
     ]);
   });
 });
@@ -65,7 +85,12 @@ describe("CRD detection", () => {
   });
 
   it("requires the ArgoCD Application kind, not just the argoproj group", () => {
-    expect(hasArgoCDCRDs([crd("argoproj.io", "Workflow")])).toBe(false);
+    expect(hasArgoCDCRDs([argoWorkflow])).toBe(false);
     expect(hasArgoCDCRDs([argo])).toBe(true);
+  });
+
+  it("recognises the Argo Workflows Workflow CRD", () => {
+    expect(hasArgoWorkflowCRDs([argo])).toBe(false);
+    expect(hasArgoWorkflowCRDs([argoWorkflow])).toBe(true);
   });
 });

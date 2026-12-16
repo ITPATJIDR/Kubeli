@@ -13,6 +13,7 @@ import {
   listHelmReleases,
   listFluxKustomizations,
   listArgoCDApplications,
+  listArgoWorkflows,
 } from "../../../tauri/commands";
 import type {
   CRDInfo,
@@ -26,6 +27,7 @@ import type {
   HelmReleaseInfo,
   FluxKustomizationInfo,
   ArgoCDApplicationInfo,
+  ArgoWorkflowInfo,
 } from "../../../types";
 import { createClusterScopedHook, createOptionalNamespaceHook } from "../factory";
 import type { UseK8sResourcesOptions, UseK8sResourcesReturn } from "../types";
@@ -38,7 +40,9 @@ import { type KubeliError, toKubeliError, getErrorMessage } from "../../../types
 /**
  * Hook for fetching CustomResourceDefinitions (cluster-scoped).
  */
-export const useCRDs = createClusterScopedHook<CRDInfo>("CRDs", listCRDs);
+export const useCRDs = createClusterScopedHook<CRDInfo>("CRDs", listCRDs, {
+  staleTimeMs: 5 * 60_000,
+});
 
 export function filterCustomResourcesByNamespaces(
   resources: CustomResourceInfo[],
@@ -272,4 +276,12 @@ export const useFluxKustomizations = createOptionalNamespaceHook<FluxKustomizati
 export const useArgoCDApplications = createOptionalNamespaceHook<ArgoCDApplicationInfo>(
   "ArgoCD Applications",
   listArgoCDApplications
+);
+
+/**
+ * Hook for fetching Argo Workflows.
+ */
+export const useArgoWorkflows = createOptionalNamespaceHook<ArgoWorkflowInfo>(
+  "Argo Workflows",
+  listArgoWorkflows
 );

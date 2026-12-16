@@ -35,6 +35,7 @@ export const usePods = createNamespacedHook<PodInfo>({
   supportsWatch: true,
   watchFn: watchPods,
   watchEventPrefix: "pods",
+  reflectorResource: "pods",
 });
 
 /**
@@ -48,6 +49,7 @@ export const useDeployments = createListOptionsHook<DeploymentInfo>(
     supportsWatch: true,
     watchFn: watchDeployments,
     watchEventPrefix: "deployments",
+    reflectorResource: "deployments",
   }
 );
 

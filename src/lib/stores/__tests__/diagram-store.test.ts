@@ -316,7 +316,7 @@ describe("DiagramStore", () => {
       });
 
       const state = useDiagramStore.getState();
-      expect(state.visibleNodeTypes.size).toBe(6);
+      expect(state.visibleNodeTypes.size).toBe(8);
       expect(state.searchQuery).toBe("");
       expect(state.highlightedNodeIds.size).toBe(0);
     });

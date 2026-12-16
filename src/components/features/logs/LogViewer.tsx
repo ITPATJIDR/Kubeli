@@ -88,6 +88,8 @@ export function LogViewer({ namespace, podName, initialContainer, logTabId, onOp
     setUseRegex,
     logLevel,
     setLogLevel,
+    removeDuplicates,
+    setRemoveDuplicates,
     regexError,
     searchRegex,
     filteredLogs,
@@ -158,14 +160,35 @@ export function LogViewer({ namespace, podName, initialContainer, logTabId, onOp
     }
   }, [initialContainer, containers, setSelectedContainer]);
 
-  // Auto-follow: start streaming automatically when log viewer mounts
-  // Detail pane is safe: TabsContent without forceMount only mounts when the Logs tab is active
+  // Auto-follow: wait until selectedContainer is resolved so multi-container
+  // pods do not start a stream with container=null (which K8s rejects with 400).
   const hasAutoStarted = useRef(false);
   useEffect(() => {
-    if (hasAutoStarted.current || isStreaming || isLoading || isPodNotFound || showPreviousLogs) return;
+    if (
+      hasAutoStarted.current ||
+      !selectedContainer ||
+      (initialContainer &&
+        containers.includes(initialContainer) &&
+        selectedContainer !== initialContainer) ||
+      isStreaming ||
+      isLoading ||
+      isPodNotFound ||
+      showPreviousLogs
+    ) {
+      return;
+    }
     hasAutoStarted.current = true;
     startStream();
-  }, [isStreaming, isLoading, isPodNotFound, showPreviousLogs, startStream]);
+  }, [
+    selectedContainer,
+    initialContainer,
+    containers,
+    isStreaming,
+    isLoading,
+    isPodNotFound,
+    showPreviousLogs,
+    startStream,
+  ]);
 
   return (
     <div className="relative flex h-full flex-col bg-background">
@@ -216,6 +239,8 @@ export function LogViewer({ namespace, podName, initialContainer, logTabId, onOp
           onLogColoringChange: setLogColoring,
           ansiColors,
           onAnsiColorsChange: setAnsiColors,
+          removeDuplicates,
+          onRemoveDuplicatesChange: setRemoveDuplicates,
           timestampMode,
           onTimestampModeChange: setTimestampMode,
           labels: {
@@ -224,6 +249,7 @@ export function LogViewer({ namespace, podName, initialContainer, logTabId, onOp
             lineWrap: t("logs.lineWrap"),
             logColoring: t("logs.logColoring"),
             ansiColors: t("logs.ansiColors"),
+            removeDuplicates: t("logs.removeDuplicates"),
             timestamp: t("logs.timestampSection"),
             timestampOff: t("logs.timestampOff"),
             timestampUtc: t("logs.timestampUtc"),

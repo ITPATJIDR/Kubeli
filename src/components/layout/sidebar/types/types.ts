@@ -17,6 +17,8 @@ export type KnownResourceType =
   | "flux-kustomizations"
   // ArgoCD
   | "argocd-applications"
+  // Argo Workflows
+  | "argo-workflows"
   // Workloads
   | "workloads-overview"
   | "deployments"

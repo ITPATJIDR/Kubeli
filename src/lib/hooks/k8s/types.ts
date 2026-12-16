@@ -14,6 +14,8 @@ export interface UseK8sResourcesOptions {
   namespace?: string;
   /** Auto-start watch on mount (efficient WebSocket-based updates, pods only) */
   autoWatch?: boolean;
+  /** Freshness window in ms before cached data is re-fetched on mount (default: 30000) */
+  staleTimeMs?: number;
 }
 
 /**
@@ -56,6 +58,8 @@ export interface ResourceHookConfig<T> {
   watchFn?: (watchId: string, namespace?: string) => Promise<void>;
   /** Event channel prefix for watch events (e.g., "pods", "namespaces") */
   watchEventPrefix?: string;
+  /** Rust-side reflector resource key for single-source-of-truth streaming */
+  reflectorResource?: "pods" | "deployments" | "nodes" | "events";
   /** Post-processing function for data */
   postProcess?: (data: T[]) => T[];
 }

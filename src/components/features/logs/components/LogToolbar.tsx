@@ -45,6 +45,8 @@ export interface DisplayOptionsProps {
   onLogColoringChange: (checked: boolean) => void;
   ansiColors: boolean;
   onAnsiColorsChange: (checked: boolean) => void;
+  removeDuplicates?: boolean;
+  onRemoveDuplicatesChange?: (checked: boolean) => void;
   timestampMode: TimestampMode;
   onTimestampModeChange: (mode: TimestampMode) => void;
   labels: DisplayOptionsLabels;
@@ -188,6 +190,8 @@ export function LogToolbar({
             ansiColors={displayOptions.ansiColors}
             onAnsiColorsChange={displayOptions.onAnsiColorsChange}
             onLogColoringChange={displayOptions.onLogColoringChange}
+            removeDuplicates={displayOptions.removeDuplicates}
+            onRemoveDuplicatesChange={displayOptions.onRemoveDuplicatesChange}
             timestampMode={displayOptions.timestampMode}
             onTimestampModeChange={displayOptions.onTimestampModeChange}
             labels={displayOptions.labels}

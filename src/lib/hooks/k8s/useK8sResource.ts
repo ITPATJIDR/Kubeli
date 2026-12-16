@@ -3,8 +3,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import { useClusterStore } from "../../stores/cluster-store";
-import { useResourceCacheStore } from "../../stores/resource-cache-store";
-import { stopWatch } from "../../tauri/commands";
+import { DEFAULT_STALE_TIME_MS, useResourceCacheStore } from "../../stores/resource-cache-store";
+import { getReflectorStatus, stopWatch } from "../../tauri/commands";
 import { useAppActive } from "../useAppActive";
 import { pSettledWithLimit, MAX_CONCURRENT_NS_REQUESTS, NAMESPACE_CHANGE_DEBOUNCE_MS } from "./utils";
 import { toKubeliError, getErrorMessage } from "../../types/errors";
@@ -22,6 +22,7 @@ export function useK8sResource<T>(
   options: UseK8sResourcesOptions = {}
 ): UseK8sResourcesReturn<T> {
   const isConnected = useClusterStore((s) => s.isConnected);
+  const clusterContext = useClusterStore((s) => s.currentCluster?.context ?? "");
   // False while the window is hidden or unfocused: pollers and watches pause
   const active = useAppActive();
   const selectedNamespaces = useClusterStore((s) => s.selectedNamespaces);
@@ -32,12 +33,17 @@ export function useK8sResource<T>(
   const namespace = options.namespace ?? (selectedNamespaces.length === 1 ? selectedNamespaces[0] : "");
   const getCache = useResourceCacheStore((s) => s.getCache);
   const setCache = useResourceCacheStore((s) => s.setCache);
+  const hydrateFromDisk = useResourceCacheStore((s) => s.hydrateFromDisk);
+  const isStale = useResourceCacheStore((s) => s.isStale);
+  const staleTimeMs = options.staleTimeMs ?? DEFAULT_STALE_TIME_MS;
   const cacheKey = `${config.displayName}:${options.namespace ?? (isConfiguredAllNs ? `configured:${configuredNamespaces.slice().sort().join(",")}` : isMultiNs ? selectedNamespaces.slice().sort().join(",") : namespace)}`;
+  const wasActiveRef = useRef(active);
 
   const [data, setData] = useState<T[]>(() => getCache<T>(cacheKey));
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<KubeliError | null>(null);
   const [isWatching, setIsWatching] = useState(false);
+  const [reflectorActive, setReflectorActive] = useState(false);
   const [watchIds, setWatchIds] = useState<string[]>([]);
   const watchRetryUntilRef = useRef<number | null>(null);
   const watchNamespacesRef = useRef<string[]>([]);
@@ -56,7 +62,9 @@ export function useK8sResource<T>(
   const refresh = useCallback(async () => {
     if (!isConnected) return;
     const seq = ++refreshSeq.current;
-    setIsLoading(true);
+    if (getCache<T>(cacheKey).length === 0) {
+      setIsLoading(true);
+    }
     setError(null);
     autoRefreshPausedRef.current = false;
     try {
@@ -113,7 +121,10 @@ export function useK8sResource<T>(
       if (seq !== refreshSeq.current) return;
 
       setData(result);
-      setCache(cacheKey, result);
+      setCache(cacheKey, result, {
+        context: clusterContext,
+        resourceName: config.displayName,
+      });
     } catch (e) {
       if (seq !== refreshSeq.current) return;
       const kubeliError = toKubeliError(e);
@@ -128,7 +139,7 @@ export function useK8sResource<T>(
         setIsLoading(false);
       }
     }
-  }, [isConnected, namespace, isMultiNs, isConfiguredAllNs, configuredNamespaces, selectedNamespaces, config, cacheKey, setCache]);
+  }, [isConnected, namespace, isMultiNs, isConfiguredAllNs, configuredNamespaces, selectedNamespaces, config, cacheKey, setCache, getCache, clusterContext]);
 
   // Manual retry — clears error, resets paused state, triggers fresh fetch
   const retry = useCallback(async () => {
@@ -141,7 +152,7 @@ export function useK8sResource<T>(
   // ── Watch management ──────────────────────────────────────────────
 
   const startWatch = useCallback(async () => {
-    if (!isConnected || watchIds.length > 0 || watchStartingRef.current || !config.supportsWatch) return;
+    if (!isConnected || watchIds.length > 0 || watchStartingRef.current || !config.supportsWatch || reflectorActive) return;
     watchStartingRef.current = true;
 
     let namespacesToWatch: (string | undefined)[];
@@ -192,7 +203,7 @@ export function useK8sResource<T>(
     } finally {
       watchStartingRef.current = false;
     }
-  }, [isConnected, watchIds, namespace, isMultiNs, isConfiguredAllNs, selectedNamespaces, configuredNamespaces, config.displayName, config.supportsWatch, config.watchFn]);
+  }, [isConnected, watchIds, namespace, isMultiNs, isConfiguredAllNs, selectedNamespaces, configuredNamespaces, config.displayName, config.supportsWatch, config.watchFn, reflectorActive]);
 
   const stopWatchFn = useCallback(async () => {
     if (watchIdsRef.current.length === 0) return;
@@ -323,12 +334,231 @@ export function useK8sResource<T>(
     autoRefreshPausedRef.current = false;
   }, [cacheKey, getCache]);
 
-  // Initial fetch, repeated once when the app comes back from idle
+  // Hydrate from SQLite disk cache on cold start, then use Rust reflector
+  // (when available) or fetch via listFn if stale/resumed.
   useEffect(() => {
-    if (isConnected && active) {
+    const resumedFromIdle = !wasActiveRef.current && active;
+    wasActiveRef.current = active;
+    if (!isConnected || !active) return;
+
+    let cancelled = false;
+    const hasMemory = getCache<T>(cacheKey).length > 0;
+
+    if (!hasMemory && clusterContext) {
+      const seqAtHydrate = refreshSeq.current;
+      void hydrateFromDisk<T>(clusterContext, cacheKey, config.displayName).then((entry) => {
+        if (cancelled || !entry || seqAtHydrate !== refreshSeq.current) return;
+        setData(entry.data);
+      });
+    }
+
+    if (config.reflectorResource && typeof getReflectorStatus === "function") {
+      void getReflectorStatus(config.reflectorResource)
+        .then((status) => {
+          if (cancelled) return;
+          if (status?.active && !status.forbidden) {
+            setReflectorActive(true);
+            if (status.synced) {
+              if (resumedFromIdle || isStale(cacheKey, staleTimeMs) || !hasMemory) {
+                refresh();
+              }
+            } else if (!hasMemory) {
+              // Reflector is actively streaming initial batches; wait for
+              // BatchAdded instead of firing a duplicate Api::all list.
+              setIsLoading(true);
+            }
+          } else {
+            setReflectorActive(false);
+            if (resumedFromIdle || isStale(cacheKey, staleTimeMs)) {
+              refresh();
+            }
+          }
+        })
+        .catch(() => {
+          if (cancelled) return;
+          setReflectorActive(false);
+          if (resumedFromIdle || isStale(cacheKey, staleTimeMs)) {
+            refresh();
+          }
+        });
+    } else if (resumedFromIdle || isStale(cacheKey, staleTimeMs)) {
       refresh();
     }
-  }, [isConnected, active, refresh]);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    isConnected,
+    active,
+    cacheKey,
+    staleTimeMs,
+    isStale,
+    refresh,
+    getCache,
+    hydrateFromDisk,
+    clusterContext,
+    config.displayName,
+    config.reflectorResource,
+  ]);
+
+  // Subscribe to Rust ResourceReflectorStore progressive & delta events
+  useEffect(() => {
+    const resource = config.reflectorResource;
+    const isClusterScoped = config.clusterScoped;
+    const displayName = config.displayName;
+    const postProcess = config.postProcess;
+    if (!resource || !isConnected || !active) {
+      setReflectorActive(false);
+      return;
+    }
+
+    type ReflectorEventPayload =
+      | { type: "BatchAdded"; data: T[] }
+      | { type: "Added"; data: T }
+      | { type: "Modified"; data: T }
+      | { type: "Deleted"; data: T }
+      | { type: "Synced"; data: string[] }
+      | { type: "Forbidden" };
+
+    let cancelled = false;
+    let unlistenFn: UnlistenFn | null = null;
+
+    const getUid = (item: T): string | undefined =>
+      (item as unknown as { uid?: string }).uid;
+
+    const matchesNamespace = (item: T): boolean => {
+      if (isClusterScoped) return true;
+      const ns = (item as unknown as { namespace?: string }).namespace;
+      if (isConfiguredAllNs && configuredNamespaces.length > 0) {
+        return ns != null && configuredNamespaces.includes(ns);
+      }
+      if (isMultiNs) {
+        return ns != null && selectedNamespaces.includes(ns);
+      }
+      if (namespace) {
+        return ns === namespace;
+      }
+      return true;
+    };
+
+    const applyUpdate = (updater: (prev: T[]) => T[], persist: boolean) => {
+      setData((prev) => {
+        const raw = updater(prev);
+        const next = postProcess ? postProcess(raw) : raw;
+        if (persist) {
+          setCache(cacheKey, next, {
+            context: clusterContext,
+            resourceName: displayName,
+          });
+        }
+        return next;
+      });
+    };
+
+    listen<ReflectorEventPayload>(`reflector-${resource}`, (event) => {
+      if (cancelled) return;
+      const payload = event.payload;
+      switch (payload.type) {
+        case "BatchAdded": {
+          const matching = payload.data.filter(matchesNamespace);
+          if (matching.length > 0) {
+            applyUpdate((prev) => {
+              const byUid = new Map<string, number>();
+              const next = [...prev];
+              next.forEach((item, idx) => {
+                const uid = getUid(item);
+                if (uid) byUid.set(uid, idx);
+              });
+              for (const item of matching) {
+                const uid = getUid(item);
+                const existingIdx = uid ? byUid.get(uid) : undefined;
+                if (existingIdx !== undefined) {
+                  next[existingIdx] = item;
+                } else {
+                  if (uid) byUid.set(uid, next.length);
+                  next.push(item);
+                }
+              }
+              return next;
+            }, false);
+            setIsLoading(false);
+          }
+          break;
+        }
+        case "Added":
+        case "Modified": {
+          if (!matchesNamespace(payload.data)) break;
+          const uid = getUid(payload.data);
+          applyUpdate((prev) => {
+            if (!uid) return [...prev, payload.data];
+            const idx = prev.findIndex((item) => getUid(item) === uid);
+            if (idx >= 0) {
+              const next = [...prev];
+              next[idx] = payload.data;
+              return next;
+            }
+            return [...prev, payload.data];
+          }, true);
+          break;
+        }
+        case "Deleted": {
+          const uid = getUid(payload.data);
+          if (!uid) break;
+          applyUpdate(
+            (prev) => prev.filter((item) => getUid(item) !== uid),
+            true
+          );
+          break;
+        }
+        case "Synced": {
+          const validUids = new Set(payload.data);
+          applyUpdate(
+            (prev) =>
+              prev.filter((item) => {
+                const uid = getUid(item);
+                return !uid || validUids.has(uid);
+              }),
+            true
+          );
+          setIsLoading(false);
+          break;
+        }
+        case "Forbidden": {
+          setReflectorActive(false);
+          refresh();
+          break;
+        }
+      }
+    }).then((fn) => {
+      if (cancelled) {
+        fn();
+      } else {
+        unlistenFn = fn;
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      if (unlistenFn) unlistenFn();
+    };
+  }, [
+    config.reflectorResource,
+    config.clusterScoped,
+    config.displayName,
+    config.postProcess,
+    isConnected,
+    active,
+    cacheKey,
+    clusterContext,
+    namespace,
+    isMultiNs,
+    isConfiguredAllNs,
+    selectedNamespaces,
+    configuredNamespaces,
+    setCache,
+    refresh,
+  ]);
 
   // Idle: drop the watch streams. The auto-watch effect below brings them
   // back once the app is active again and the resume fetch has landed.
@@ -336,9 +566,9 @@ export function useK8sResource<T>(
     if (!active) stopWatchFn();
   }, [active, stopWatchFn]);
 
-  // Auto-refresh (disabled while watching, idle, or paused due to non-retryable error)
+  // Auto-refresh (disabled while watching, reflector-backed, idle, or paused due to non-retryable error)
   useEffect(() => {
-    if (!options.autoRefresh || !isConnected || !active || isWatching || autoRefreshPausedRef.current) return;
+    if (!options.autoRefresh || !isConnected || !active || isWatching || reflectorActive || autoRefreshPausedRef.current) return;
     const interval = setInterval(
       refresh,
       options.refreshInterval || config.defaultRefreshInterval || 30000
@@ -351,6 +581,7 @@ export function useK8sResource<T>(
     active,
     refresh,
     isWatching,
+    reflectorActive,
     config.defaultRefreshInterval,
   ]);
 
@@ -386,9 +617,9 @@ export function useK8sResource<T>(
     return () => clearTimeout(timer);
   }, [namespace, isMultiNs, isConfiguredAllNs, selectedNamespaces, configuredNamespaces, isWatching, watchIds, config.supportsWatch]);
 
-  // Auto-start watch if enabled (skip if paused due to non-retryable error)
+  // Auto-start watch if enabled (skip if reflector-backed or paused due to non-retryable error)
   useEffect(() => {
-    if (!options.autoWatch || !isConnected || !active || isWatching || watchIds.length > 0 || isLoading) return;
+    if (!options.autoWatch || !isConnected || !active || isWatching || reflectorActive || watchIds.length > 0 || isLoading) return;
     if (!config.supportsWatch || autoRefreshPausedRef.current) return;
 
     const retryUntil = watchRetryUntilRef.current;
@@ -399,7 +630,7 @@ export function useK8sResource<T>(
     }, delay);
 
     return () => clearTimeout(timer);
-  }, [options.autoWatch, isConnected, active, isWatching, isLoading, watchIds, config.supportsWatch, startWatch]);
+  }, [options.autoWatch, isConnected, active, isWatching, reflectorActive, isLoading, watchIds, config.supportsWatch, startWatch]);
 
   // Cleanup watches on unmount
   useEffect(() => {
@@ -416,6 +647,6 @@ export function useK8sResource<T>(
     retry,
     startWatch,
     stopWatchFn,
-    isWatching,
+    isWatching: isWatching || reflectorActive,
   };
 }

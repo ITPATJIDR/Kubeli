@@ -8,6 +8,7 @@ export const RESOURCE_I18N_KEYS: Record<string, [string, string]> = {
   "helm-releases": ["helm", "releases"],
   "flux-kustomizations": ["flux", "kustomizations"],
   "argocd-applications": ["argocd", "applications"],
+  "argo-workflows": ["argoWorkflows", "workflows"],
   "workloads-overview": ["workloads", "overview"],
   deployments: ["workloads", "deployments"],
   pods: ["workloads", "pods"],

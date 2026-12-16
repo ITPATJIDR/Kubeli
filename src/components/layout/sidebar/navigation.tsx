@@ -39,6 +39,7 @@ import {
   UserCircle,
   Users,
   Webhook,
+  Workflow,
   Wrench,
   FolderOpen,
   Archive,
@@ -49,7 +50,7 @@ import {
 } from "lucide-react";
 
 import type { NavSection } from "./types/types";
-import type { CRDInfo } from "@/lib/types";
+import type { CRDInfo, GitOpsCapabilities } from "@/lib/types";
 import { ArgoCDLogo } from "./logos";
 
 const iconClass = "size-4 shrink-0";
@@ -62,12 +63,20 @@ export const hasFluxCRDs = (crds: CRDInfo[]) =>
 export const hasArgoCDCRDs = (crds: CRDInfo[]) =>
   crds.some((crd) => crd.group === "argoproj.io" && crd.kind === "Application");
 
-// Hook to get translated navigation sections. Flux and ArgoCD entries only
-// show up when the cluster has their CRDs; Helm needs none and is always there.
-export function useNavigationSections(crds: CRDInfo[] = []): NavSection[] {
+/** Argo Workflows' Workflow CRD lives in argoproj.io */
+export const hasArgoWorkflowCRDs = (crds: CRDInfo[]) =>
+  crds.some((crd) => crd.group === "argoproj.io" && crd.kind === "Workflow");
+
+// Hook to get translated navigation sections. Flux, ArgoCD, and Argo Workflows
+// show up via lightweight API discovery (or CRD fallback); Helm needs none and is always there.
+export function useNavigationSections(
+  crds: CRDInfo[] = [],
+  gitops?: GitOpsCapabilities
+): NavSection[] {
   const t = useTranslations("navigation");
-  const showFlux = hasFluxCRDs(crds);
-  const showArgoCD = hasArgoCDCRDs(crds);
+  const showFlux = Boolean(gitops?.flux) || hasFluxCRDs(crds);
+  const showArgoCD = Boolean(gitops?.argocd) || hasArgoCDCRDs(crds);
+  const showArgoWorkflows = Boolean(gitops?.argo_workflows) || hasArgoWorkflowCRDs(crds);
 
   return useMemo(
     () => [
@@ -95,6 +104,9 @@ export function useNavigationSections(crds: CRDInfo[] = []): NavSection[] {
             : []),
           ...(showArgoCD
             ? [{ id: "argocd-applications" as const, label: "ArgoCD", icon: <ArgoCDLogo className={iconClass} /> }]
+            : []),
+          ...(showArgoWorkflows
+            ? [{ id: "argo-workflows" as const, label: t("argoWorkflows"), icon: <Workflow className={iconClass} /> }]
             : []),
         ],
       },
@@ -183,6 +195,6 @@ export function useNavigationSections(crds: CRDInfo[] = []): NavSection[] {
         ],
       },
     ],
-    [t, showFlux, showArgoCD],
+    [t, showFlux, showArgoCD, showArgoWorkflows],
   );
 }

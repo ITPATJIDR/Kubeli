@@ -52,6 +52,7 @@ export const implementedViews: KnownResourceType[] = [
   "helm-releases",
   "flux-kustomizations",
   "argocd-applications",
+  "argo-workflows",
 ];
 
 export function isImplementedView(resource: ResourceType): boolean {

@@ -68,17 +68,84 @@ export function highlightWithString(text: string, query: string): React.ReactNod
   );
 }
 
+const SYNTAX_TOKEN_REGEX =
+  /(https?:\/\/[^\s"'<>]+)|(\b(?:ERROR|FATAL|PANIC|CRITICAL|FAIL(?:ED)?)\b)|(\b(?:WARN(?:ING)?)\b)|(\bINFO\b)|(\b(?:DEBUG|TRACE)\b)|(\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\b)|(\b[2345]\d{2}\b)|(\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b)|(\b\d+(?:\.\d+)?(?:ms|us|ns|s|m|h|KiB|MiB|GiB|KB|MB|GB)\b)|("(?:[a-zA-Z_][a-zA-Z0-9_.-]*)"(?=\s*:))|(\b[a-zA-Z_][a-zA-Z0-9_.-]*(?==))/g;
+
+/**
+ * Applies multi-color syntax highlighting for common log tokens
+ * (URLs, log levels, HTTP methods/status codes, IPs, durations, key=value / JSON keys).
+ */
+export function colorizeLogLine(text: string): React.ReactNode {
+  if (!text) return text;
+
+  const nodes: React.ReactNode[] = [];
+  let lastIndex = 0;
+  let key = 0;
+  SYNTAX_TOKEN_REGEX.lastIndex = 0;
+
+  for (const match of text.matchAll(SYNTAX_TOKEN_REGEX)) {
+    const token = match[0];
+    const index = match.index ?? 0;
+    if (index > lastIndex) {
+      nodes.push(text.slice(lastIndex, index));
+    }
+
+    let className = "";
+    if (match[1]) {
+      className = "text-cyan-600 dark:text-cyan-400 underline";
+    } else if (match[2]) {
+      className = "text-red-500 dark:text-red-400 font-semibold";
+    } else if (match[3]) {
+      className = "text-amber-500 dark:text-amber-400 font-semibold";
+    } else if (match[4]) {
+      className = "text-sky-600 dark:text-sky-400 font-semibold";
+    } else if (match[5]) {
+      className = "text-zinc-500 dark:text-zinc-400";
+    } else if (match[6]) {
+      className = "text-violet-600 dark:text-violet-400 font-medium";
+    } else if (match[7]) {
+      const code = Number(token);
+      if (code >= 500) className = "text-red-500 dark:text-red-400 font-semibold";
+      else if (code >= 400) className = "text-amber-500 dark:text-amber-400 font-medium";
+      else if (code >= 300) className = "text-cyan-500 dark:text-cyan-400";
+      else className = "text-emerald-600 dark:text-emerald-400 font-medium";
+    } else if (match[8]) {
+      className = "text-teal-600 dark:text-teal-400";
+    } else if (match[9]) {
+      className = "text-purple-600 dark:text-purple-400";
+    } else if (match[10] || match[11]) {
+      className = "text-indigo-600 dark:text-indigo-300";
+    }
+
+    nodes.push(
+      <span key={key++} className={className}>
+        {token}
+      </span>
+    );
+    lastIndex = index + token.length;
+  }
+
+  if (lastIndex === 0) return text;
+  if (lastIndex < text.length) {
+    nodes.push(text.slice(lastIndex));
+  }
+  return nodes;
+}
+
 /**
  * Applies the active search highlight to a log message.
- * Returns the plain string when no search is active.
+ * Returns syntax-colored tokens when `logColoring` is enabled and no search is active.
  */
 export function highlightMessage(
   message: string,
   searchQuery: string,
   useRegex: boolean,
-  searchRegex: RegExp | null
+  searchRegex: RegExp | null,
+  logColoring = false
 ): React.ReactNode {
-  if (!searchQuery) return message;
+  if (!searchQuery) {
+    return logColoring ? colorizeLogLine(message) : message;
+  }
   if (useRegex && searchRegex) return highlightWithRegex(message, searchRegex);
   return highlightWithString(message, searchQuery);
 }

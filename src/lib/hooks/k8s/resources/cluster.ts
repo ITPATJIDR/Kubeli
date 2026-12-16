@@ -7,7 +7,12 @@ import { createClusterScopedHook, createNamespacedHook } from "../factory";
 /**
  * Hook for fetching Nodes (cluster-scoped).
  */
-export const useNodes = createClusterScopedHook<NodeInfo>("Nodes", listNodes);
+export const useNodes = createNamespacedHook<NodeInfo>({
+  displayName: "Nodes",
+  listFn: () => listNodes(),
+  clusterScoped: true,
+  reflectorResource: "nodes",
+});
 
 /**
  * Hook for fetching Namespaces (cluster-scoped).
@@ -25,6 +30,7 @@ export const useEvents = createNamespacedHook<EventInfo>({
   displayName: "Events",
   listFn: listEvents,
   defaultRefreshInterval: 10000,
+  reflectorResource: "events",
   postProcess: (events) => {
     // Sort by last timestamp (most recent first)
     return [...events].sort((a, b) => {

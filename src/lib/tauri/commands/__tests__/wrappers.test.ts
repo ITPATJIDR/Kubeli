@@ -17,6 +17,7 @@ import * as resources from "../resources";
 import * as shell from "../shell";
 import * as watch from "../watch";
 import * as argocd from "../argocd";
+import * as argoWorkflows from "../argo_workflows";
 import * as oidc from "../oidc";
 import * as tauriCommands from "../../commands";
 import * as tauriIndex from "../../index";
@@ -72,6 +73,13 @@ const cases: TestCase[] = [
   { name: "syncArgoCDApplication", run: () => argocd.syncArgoCDApplication("app", "argocd"), expectedCommand: "sync_argocd_application", expectedPayload: { name: "app", namespace: "argocd" } },
   { name: "getArgoCDApplicationHistory", run: () => argocd.getArgoCDApplicationHistory("app", "argocd"), expectedCommand: "get_argocd_application_history", expectedPayload: { name: "app", namespace: "argocd" } },
   { name: "rollbackArgoCDApplication", run: () => argocd.rollbackArgoCDApplication("app", "argocd", 5), expectedCommand: "rollback_argocd_application", expectedPayload: { name: "app", namespace: "argocd", id: 5 } },
+  { name: "listArgoWorkflows", run: () => argoWorkflows.listArgoWorkflows("argo"), expectedCommand: "list_argo_workflows", expectedPayload: { namespace: "argo" } },
+  { name: "getArgoWorkflowGraph", run: () => argoWorkflows.getArgoWorkflowGraph("wf", "argo"), expectedCommand: "get_argo_workflow_graph", expectedPayload: { name: "wf", namespace: "argo" } },
+  { name: "retryArgoWorkflow", run: () => argoWorkflows.retryArgoWorkflow("wf", "argo"), expectedCommand: "retry_argo_workflow", expectedPayload: { name: "wf", namespace: "argo" } },
+  { name: "resubmitArgoWorkflow", run: () => argoWorkflows.resubmitArgoWorkflow("wf", "argo"), expectedCommand: "resubmit_argo_workflow", expectedPayload: { name: "wf", namespace: "argo" } },
+  { name: "terminateArgoWorkflow", run: () => argoWorkflows.terminateArgoWorkflow("wf", "argo"), expectedCommand: "terminate_argo_workflow", expectedPayload: { name: "wf", namespace: "argo" } },
+  { name: "suspendArgoWorkflow", run: () => argoWorkflows.suspendArgoWorkflow("wf", "argo"), expectedCommand: "suspend_argo_workflow", expectedPayload: { name: "wf", namespace: "argo" } },
+  { name: "resumeArgoWorkflow", run: () => argoWorkflows.resumeArgoWorkflow("wf", "argo"), expectedCommand: "resume_argo_workflow", expectedPayload: { name: "wf", namespace: "argo" } },
   { name: "oidcStartAuth", run: () => oidc.oidcStartAuth("https://issuer", "client", ["openid"]), expectedCommand: "oidc_start_auth", expectedPayload: { issuerUrl: "https://issuer", clientId: "client", extraScopes: ["openid"] } },
   { name: "oidcHandleCallback", run: () => oidc.oidcHandleCallback("code123", "state456"), expectedCommand: "oidc_handle_callback", expectedPayload: { code: "code123", state: "state456" } },
   { name: "generateResourceGraph", run: () => graph.generateResourceGraph(["default"]), expectedCommand: "generate_resource_graph", expectedPayload: { namespaces: ["default"] } },
@@ -168,6 +176,10 @@ const cases: TestCase[] = [
   { name: "listRoleBindings", run: () => resources.listRoleBindings("default"), expectedCommand: "list_role_bindings", expectedPayload: { namespace: "default" } },
   { name: "listClusterRoles", run: () => resources.listClusterRoles(), expectedCommand: "list_cluster_roles" },
   { name: "listClusterRoleBindings", run: () => resources.listClusterRoleBindings(), expectedCommand: "list_cluster_role_bindings" },
+  { name: "getCachedResources", run: () => resources.getCachedResources("dev", "Pods:default"), expectedCommand: "get_cached_resources", expectedPayload: { context: "dev", key: "Pods:default" } },
+  { name: "setCachedResources", run: () => resources.setCachedResources("dev", "Pods:default", "Pods", []), expectedCommand: "set_cached_resources", expectedPayload: { context: "dev", key: "Pods:default", resourceName: "Pods", data: [] } },
+  { name: "clearClusterResourceCache", run: () => resources.clearClusterResourceCache("dev"), expectedCommand: "clear_cluster_resource_cache", expectedPayload: { context: "dev" } },
+  { name: "detectGitopsCapabilities", run: () => resources.detectGitopsCapabilities(), expectedCommand: "detect_gitops_capabilities" },
   { name: "listCRDs", run: () => resources.listCRDs(), expectedCommand: "list_crds" },
   {
     name: "listCustomResources",

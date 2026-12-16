@@ -61,8 +61,8 @@ export const LogLine = memo(function LogLine({
     }
     // ansiColors off (or no codes present): strip so raw escapes never render
     const plain = ansiColors ? log.message : stripAnsi(log.message);
-    return highlightMessage(plain, searchQuery, useRegex, searchRegex);
-  }, [isAnsi, ansiColors, log.message, searchQuery, useRegex, searchRegex]);
+    return highlightMessage(plain, searchQuery, useRegex, searchRegex, logColoring);
+  }, [isAnsi, ansiColors, log.message, searchQuery, useRegex, searchRegex, logColoring]);
 
   // Pod names typically follow: <deployment>-<replicaset-hash>-<pod-hash>.
   // Show the last two segments for brevity; full name stays in the title.

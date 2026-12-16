@@ -547,14 +547,22 @@ export interface ClusterMemorySummary {
 export type GraphNodeType =
   | "namespace"
   | "ingress"
+  | "gateway"
   | "service"
   | "deployment"
   | "pod"
-  | "external";
+  | "external"
+  | "cloud_service";
 
 export type GraphNodeStatus = "healthy" | "warning" | "error" | "unknown";
 
-export type GraphEdgeType = "owns" | "contains" | "routes" | "selects" | "cross_namespace";
+export type GraphEdgeType =
+  | "owns"
+  | "contains"
+  | "routes"
+  | "selects"
+  | "cross_namespace"
+  | "connects_to";
 
 export interface GraphNode {
   id: string;
@@ -571,6 +579,10 @@ export interface GraphNode {
   // Sub-flow properties
   is_group: boolean;
   child_count: number | null;
+  // Cost & cloud service metadata
+  estimated_monthly_cost?: number | null;
+  cloud_provider?: string | null;
+  cloud_service_kind?: string | null;
 }
 
 export interface GraphEdge {
@@ -585,6 +597,7 @@ export interface GraphData {
   nodes: GraphNode[];
   edges: GraphEdge[];
   errors: string[];
+  total_monthly_cost?: number | null;
 }
 
 // Namespace info
@@ -1411,6 +1424,37 @@ export interface ArgoCDApplicationInfo {
   created_at: string | null;
 }
 
+export interface ArgoCDGraphNode {
+  id: string;
+  kind: string;
+  name: string;
+  namespace: string | null;
+  group: string | null;
+  version: string | null;
+  sync_status: string | null;
+  health_status: string | null;
+  health_message: string | null;
+  requires_pruning: boolean;
+  is_root: boolean;
+}
+
+export interface ArgoCDGraphEdge {
+  id: string;
+  source: string;
+  target: string;
+  label: string | null;
+}
+
+export interface ArgoCDGraph {
+  app_name: string;
+  app_namespace: string;
+  sync_status: string;
+  health_status: string;
+  revision: string | null;
+  nodes: ArgoCDGraphNode[];
+  edges: ArgoCDGraphEdge[];
+}
+
 // X.509 certificate inspection (TLS secrets)
 export interface CertificateInfo {
   subject: string;
@@ -1438,4 +1482,90 @@ export interface CertificateChain {
   certificates: CertificateInfo[];
   /** Set when the PEM could not be parsed at all */
   error: string | null;
+}
+
+// Argo Workflows types
+export type ArgoWorkflowPhase =
+  | "pending"
+  | "running"
+  | "succeeded"
+  | "failed"
+  | "error"
+  | "unknown";
+
+export interface ArgoWorkflowInfo {
+  name: string;
+  namespace: string;
+  uid: string;
+  phase: ArgoWorkflowPhase;
+  progress: string;
+  duration_secs: number | null;
+  started_at: string | null;
+  finished_at: string | null;
+  entrypoint: string;
+  template_ref: string | null;
+  message: string | null;
+  suspended: boolean;
+  created_at: string | null;
+}
+
+export interface ArgoWorkflowContainerInfo {
+  name: string;
+  is_init: boolean;
+  state: string;
+  reason: string | null;
+  message: string | null;
+  exit_code: number | null;
+}
+
+export interface ArgoWorkflowParam {
+  name: string;
+  value: string;
+}
+
+export interface ArgoWorkflowGraphNode {
+  id: string;
+  name: string;
+  display_name: string;
+  node_type: string;
+  template_name: string | null;
+  phase: string;
+  started_at: string | null;
+  finished_at: string | null;
+  duration_secs: number | null;
+  message: string | null;
+  pod_name: string | null;
+  pod_status_reason: string | null;
+  containers: ArgoWorkflowContainerInfo[];
+  host_node_name: string | null;
+  boundary_id: string | null;
+  children: string[];
+  outbound_nodes: string[];
+  inputs: ArgoWorkflowParam[];
+  outputs: ArgoWorkflowParam[];
+}
+
+export interface ArgoWorkflowGraphEdge {
+  id: string;
+  source: string;
+  target: string;
+}
+
+export interface ArgoWorkflowGraph {
+  workflow_name: string;
+  namespace: string;
+  phase: ArgoWorkflowPhase;
+  progress: string;
+  duration_secs: number | null;
+  started_at: string | null;
+  finished_at: string | null;
+  message: string | null;
+  nodes: ArgoWorkflowGraphNode[];
+  edges: ArgoWorkflowGraphEdge[];
+}
+
+export interface GitOpsCapabilities {
+  flux: boolean;
+  argocd: boolean;
+  argo_workflows: boolean;
 }

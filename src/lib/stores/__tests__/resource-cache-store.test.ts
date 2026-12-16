@@ -45,5 +45,23 @@ describe("resource-cache-store", () => {
     setCache("Pods:default", [1, 2]);
     clearCache();
     expect(useResourceCacheStore.getState().cache).toEqual({});
+    expect(useResourceCacheStore.getState().timestamps).toEqual({});
+  });
+
+  it("tracks freshness via isStale and staleTimeMs", () => {
+    jest.useFakeTimers();
+    const { setCache, isStale } = useResourceCacheStore.getState();
+
+    expect(isStale("Pods:default", 30_000)).toBe(true);
+    setCache("Pods:default", [{ name: "pod-1" }]);
+    expect(isStale("Pods:default", 30_000)).toBe(false);
+
+    jest.advanceTimersByTime(29_999);
+    expect(isStale("Pods:default", 30_000)).toBe(false);
+
+    jest.advanceTimersByTime(1);
+    expect(isStale("Pods:default", 30_000)).toBe(true);
+    expect(isStale("Pods:default", 0)).toBe(true);
+    jest.useRealTimers();
   });
 });

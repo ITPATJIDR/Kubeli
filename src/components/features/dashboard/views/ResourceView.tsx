@@ -93,6 +93,7 @@ import {
   HelmReleasesView,
   FluxKustomizationsView,
   ArgoCDApplicationsView,
+  ArgoWorkflowsView,
 } from "./gitops";
 import { CustomResourcesView } from "./custom-resources/CustomResourcesView";
 
@@ -231,6 +232,8 @@ export function ResourceView({ activeResource }: ResourceViewProps) {
       return <FluxKustomizationsView />;
     case "argocd-applications":
       return <ArgoCDApplicationsView />;
+    case "argo-workflows":
+      return <ArgoWorkflowsView />;
 
     // Special views
     case "pod-logs":

@@ -9,6 +9,7 @@ import type {
   DeploymentInfo,
   EndpointSliceInfo,
   EventInfo,
+  GitOpsCapabilities,
   HPAInfo,
   IngressClassInfo,
   IngressInfo,
@@ -216,6 +217,35 @@ export async function listClusterRoleBindings(): Promise<ClusterRoleBindingInfo[
 }
 
 // Administration resources
+export interface CachedResourceEntry<T = unknown> {
+  data: T[];
+  updated_at_ms: number;
+}
+
+export async function getCachedResources<T = unknown>(
+  context: string,
+  key: string
+): Promise<CachedResourceEntry<T> | null> {
+  return invoke<CachedResourceEntry<T> | null>("get_cached_resources", { context, key });
+}
+
+export async function setCachedResources<T = unknown>(
+  context: string,
+  key: string,
+  resourceName: string,
+  data: T[]
+): Promise<void> {
+  return invoke<void>("set_cached_resources", { context, key, resourceName, data });
+}
+
+export async function clearClusterResourceCache(context?: string): Promise<void> {
+  return invoke<void>("clear_cluster_resource_cache", { context });
+}
+
+export async function detectGitopsCapabilities(): Promise<GitOpsCapabilities> {
+  return invoke<GitOpsCapabilities>("detect_gitops_capabilities");
+}
+
 export async function listCRDs(): Promise<CRDInfo[]> {
   return invoke<CRDInfo[]>("list_crds");
 }
@@ -360,4 +390,16 @@ export async function resumeCronjob(name: string, namespace: string): Promise<vo
 /** Renders the manual Job for a CronJob as YAML for review before creating. */
 export async function getCronjobJobYaml(name: string, namespace: string): Promise<string> {
   return invoke("get_cronjob_job_yaml", { name, namespace });
+}
+
+export interface ReflectorStatus {
+  active: boolean;
+  synced: boolean;
+  forbidden: boolean;
+}
+
+export async function getReflectorStatus(
+  resource: "pods" | "deployments" | "nodes" | "events"
+): Promise<ReflectorStatus> {
+  return invoke<ReflectorStatus>("get_reflector_status", { resource });
 }

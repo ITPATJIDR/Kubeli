@@ -23,5 +23,5 @@ export { nodeColumns, getNodeColumns, crdColumns, priorityClassColumns, runtimeC
 export { hpaColumns, limitRangeColumns, resourceQuotaColumns, pdbColumns } from "./scaling";
 
 // Extensions
-export { helmReleaseColumns, getHelmReleaseColumns, fluxKustomizationColumns, argoCDApplicationColumns } from "./extensions";
+export { helmReleaseColumns, getHelmReleaseColumns, fluxKustomizationColumns, argoCDApplicationColumns, argoWorkflowColumns } from "./extensions";
 export { validatingAdmissionPolicyColumns, validatingAdmissionPolicyBindingColumns, MatchSummaryCell, ValidationActionBadges } from "./admission";

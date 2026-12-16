@@ -21,6 +21,10 @@ interface UseLogFilterReturn {
   logLevel: string;
   /** Set log level filter */
   setLogLevel: (level: string) => void;
+  /** Whether duplicate log lines are removed */
+  removeDuplicates: boolean;
+  /** Toggle duplicate removal */
+  setRemoveDuplicates: (enabled: boolean) => void;
   /** Regex validation error message */
   regexError: string | null;
   /** Compiled search regex (null if invalid or not using regex) */
@@ -39,6 +43,7 @@ export function useLogFilter({ logs }: UseLogFilterOptions): UseLogFilterReturn 
   const [searchQuery, setSearchQuery] = useState("");
   const [useRegex, setUseRegex] = useState(false);
   const [logLevel, setLogLevel] = useState<string>("all");
+  const [removeDuplicates, setRemoveDuplicates] = useState(false);
 
   // Validate and compile regex
   const regexError = useMemo(() => {
@@ -73,14 +78,26 @@ export function useLogFilter({ logs }: UseLogFilterOptions): UseLogFilterReturn 
       result = result.filter((log) => getLogLevel(log.message) === logLevel);
     }
 
+    // Deduplicate identical messages while preserving first occurrence order
+    if (removeDuplicates) {
+      const seen = new Set<string>();
+      result = result.filter((log) => {
+        const key = stripAnsi(log.message);
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+    }
+
     return result;
-  }, [logs, searchQuery, logLevel, useRegex, searchRegex]);
+  }, [logs, searchQuery, logLevel, removeDuplicates, useRegex, searchRegex]);
 
   // Reset all filters to default
   const resetFilters = useCallback(() => {
     setSearchQuery("");
     setUseRegex(false);
     setLogLevel("all");
+    setRemoveDuplicates(false);
   }, []);
 
   return {
@@ -90,6 +107,8 @@ export function useLogFilter({ logs }: UseLogFilterOptions): UseLogFilterReturn 
     setUseRegex,
     logLevel,
     setLogLevel,
+    removeDuplicates,
+    setRemoveDuplicates,
     regexError,
     searchRegex,
     filteredLogs,
