@@ -782,6 +782,10 @@
       "reconnect": "重新连接到上一个集群",
       "selector": "显示集群选择器"
     },
+    "autoCheckUpdates": {
+      "title": "自动检查更新",
+      "description": "启动时及每小时检查更新"
+    },
     "autoInstallUpdates": {
       "title": "自动安装更新",
       "description": "启动时自动下载并安装更新"
@@ -1180,13 +1184,7 @@
     "resetColumns": "重置布局",
     "resizeColumn": "拖动调整宽度，双击适应内容",
     "columnsHint": "拖动列标题以重新排序",
-    "columnsCustomized": "列（已自定义）",
-    "showingRange": "显示第 {start}–{end} 条，共 {total} 条",
-    "rowsPerPage": "每页",
-    "firstPage": "第一页",
-    "previousPage": "上一页",
-    "nextPage": "下一页",
-    "lastPage": "最后一页"
+    "columnsCustomized": "列（已自定义）"
   },
   "resourceDetail": {
     "overview": "概览",

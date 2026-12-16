@@ -48,6 +48,7 @@ import { Eye, FileText } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import type { Column, ContextMenuItemDef, SortDirection } from "../types";
+import { ResourceActionsMenu } from "./ResourceActionsMenu";
 import {
   SortableColumnHead,
   measureClassWidth,
@@ -79,6 +80,11 @@ const AUTO_MAX_COLUMN_WIDTH = 360;
 const AUTO_WIDTH_TOLERANCE = 2;
 const MEASURE_DEBOUNCE_MS = 150;
 const OVERSCAN = 10;
+
+/** Pinned actions column: 28px buttons, 2px gaps, cell padding. */
+function pinnedActionsWidth(buttons: number): number {
+  return buttons === 0 ? 0 : 20 + buttons * 28 + (buttons - 1) * 2;
+}
 
 interface ResourceTableProps<T> {
   data: T[];
@@ -156,7 +162,10 @@ function ResourceTableRowInner<T>({
 }: ResourceTableRowProps<T>) {
   const [menuOpen, setMenuOpen] = useState(false);
   const namespaceColor = namespace ? getNamespaceColor(namespace) : null;
-  const hasPinnedActions = Boolean(onViewDetails || onViewLogs);
+  const pinnedButtons =
+    Number(Boolean(onViewDetails)) +
+    Number(Boolean(onViewLogs)) +
+    Number(Boolean(contextMenuItems));
 
   const rowContent = (
     <TableRow
@@ -222,13 +231,11 @@ function ResourceTableRowInner<T>({
         </TableCell>
       ))}
       {hasFiller && <TableCell aria-hidden="true" />}
-      {hasPinnedActions && (
+      {pinnedButtons > 0 && (
         <TableCell
           data-pinned-actions="true"
-          className={cn(
-            "pinned-actions-cell sticky right-0 z-10 border-l border-border/60 text-right",
-            onViewLogs ? "w-[76px]" : "w-12"
-          )}
+          className="pinned-actions-cell sticky right-0 z-10 border-l border-border/60 text-right"
+          style={{ width: pinnedActionsWidth(pinnedButtons) }}
           onClick={(e) => e.stopPropagation()}
         >
           <div className="flex items-center justify-end gap-0.5">
@@ -258,6 +265,12 @@ function ResourceTableRowInner<T>({
               >
                 <FileText className="size-4" />
               </Button>
+            )}
+            {contextMenuItems && (
+              <ResourceActionsMenu
+                getItems={() => contextMenuItems(item)}
+                className="size-7"
+              />
             )}
           </div>
         </TableCell>
@@ -377,6 +390,9 @@ export function ResourceTable<T>({
     getScrollElement: () => scrollRef.current,
     estimateSize: () => ROW_HEIGHT,
     overscan: OVERSCAN,
+    // Render a window of rows on the very first pass instead of an empty
+    // table until the scroll element has been measured.
+    initialRect: { width: 0, height: typeof window === "undefined" ? 0 : window.innerHeight },
     // Rows are not all ROW_HEIGHT tall: cells like PodMetricsCell grow once
     // metrics arrive (usage bar, sparkline). With only the flat estimate the
     // total size is wrong, so scrolling far down lands past the real end and
@@ -398,7 +414,12 @@ export function ResourceTable<T>({
   const columnSignature = columns
     .map((c) => `${String(c.key)}=${c.label}`)
     .join("\u0000");
-  const measureEpoch = `${columnSignature}|${hasBulkActions}`;
+  // The first rows to render start a new epoch, so they are measured before
+  // paint. Otherwise a header-only first render (no data yet, or the
+  // virtualizer not knowing its viewport) fixes narrow widths and the real
+  // ones only land 150 ms later: the columns visibly jump.
+  const hasRenderedRows = virtualizer.getVirtualItems().length > 0;
+  const measureEpoch = `${columnSignature}|${hasBulkActions}|${hasRenderedRows}`;
   const measuredEpochRef = useRef<string | null>(null);
   const firstVirtualIndex = virtualizer.getVirtualItems()[0]?.index ?? 0;
   const virtualWindow = Math.floor(firstVirtualIndex / OVERSCAN);
@@ -475,6 +496,14 @@ export function ResourceTable<T>({
   const handleKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLDivElement>) => {
       if (isTypingTarget(event.target)) return;
+      // Enter/Space on a pinned action button or its menu must activate that
+      // control, not open the focused row.
+      if (
+        event.target instanceof Element &&
+        event.target.closest("[data-pinned-actions], [role='menu']")
+      ) {
+        return;
+      }
 
       if (isNavigationKey(event.key)) {
         const next = nextFocusIndex(event.key, focusedIndex, data.length);
@@ -522,8 +551,12 @@ export function ResourceTable<T>({
         !columns.find((c) => String(c.key) === k)?.width &&
         columnWidths[k] === undefined
     );
-  const hasPinnedActions = Boolean(onViewDetails || onViewLogs);
-  const actionsColWidth = hasPinnedActions ? (onViewLogs ? 76 : 48) : 0;
+  const actionsColWidth = pinnedActionsWidth(
+    Number(Boolean(onViewDetails)) +
+      Number(Boolean(onViewLogs)) +
+      Number(Boolean(contextMenuItems))
+  );
+  const hasPinnedActions = actionsColWidth > 0;
   const hasFiller = hasFixedWidths && flexKey === undefined;
   const tableMinWidth =
     flexKey !== undefined && Object.keys(autoWidths).length > 0
@@ -629,10 +662,8 @@ export function ResourceTable<T>({
             {hasPinnedActions && (
               <TableHead
                 data-pinned-actions="true"
-                className={cn(
-                  "pinned-actions-cell sticky right-0 z-30 border-l border-border/60",
-                  onViewLogs ? "w-[76px]" : "w-12"
-                )}
+                className="pinned-actions-cell sticky right-0 z-30 border-l border-border/60"
+                style={{ width: actionsColWidth }}
               />
             )}
           </TableRow>
@@ -642,6 +673,7 @@ export function ResourceTable<T>({
             <tr aria-hidden="true">
               <td
                 colSpan={columnCount}
+                className="virtual-row-skeleton"
                 style={{ height: paddingTop, padding: 0, border: 0 }}
               />
             </tr>
@@ -680,6 +712,7 @@ export function ResourceTable<T>({
             <tr aria-hidden="true">
               <td
                 colSpan={columnCount}
+                className="virtual-row-skeleton"
                 style={{ height: paddingBottom, padding: 0, border: 0 }}
               />
             </tr>
@@ -710,6 +743,7 @@ function measureAutoWidths<T>(
   // without this a table scrolled sideways jumps back on every update.
   const scroller = table.parentElement;
   const scrollLeft = scroller?.scrollLeft ?? 0;
+  const scrollTop = scroller?.scrollTop ?? 0;
   table.style.tableLayout = "fixed";
   table.style.width = "1px";
   table.style.minWidth = "0";
@@ -731,6 +765,9 @@ function measureAutoWidths<T>(
 
   heads.forEach((h, i) => (h.style.width = previous[i]));
   Object.assign(table.style, { tableLayout, width, minWidth });
-  if (scroller) scroller.scrollLeft = scrollLeft;
+  if (scroller) {
+    scroller.scrollLeft = scrollLeft;
+    scroller.scrollTop = scrollTop;
+  }
   return widths;
 }

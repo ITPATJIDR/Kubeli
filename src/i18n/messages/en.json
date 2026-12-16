@@ -782,6 +782,10 @@
       "reconnect": "Reconnect to the last cluster",
       "selector": "Show the cluster selector"
     },
+    "autoCheckUpdates": {
+      "title": "Auto Check for Updates",
+      "description": "Check for updates on startup and hourly"
+    },
     "autoInstallUpdates": {
       "title": "Auto Install Updates",
       "description": "Automatically download and install updates on startup"
@@ -1180,13 +1184,7 @@
     "resetColumns": "Reset layout",
     "resizeColumn": "Drag to resize, double-click to fit content",
     "columnsHint": "Drag column headers to reorder",
-    "columnsCustomized": "Columns (customized)",
-    "showingRange": "Showing {start}–{end} of {total}",
-    "rowsPerPage": "Rows",
-    "firstPage": "First page",
-    "previousPage": "Previous page",
-    "nextPage": "Next page",
-    "lastPage": "Last page"
+    "columnsCustomized": "Columns (customized)"
   },
   "resourceDetail": {
     "overview": "Overview",

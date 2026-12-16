@@ -56,12 +56,25 @@ where
 
     let mut items = Vec::new();
     let mut continue_token: Option<String> = None;
+    let mut restarted = false;
     loop {
         let mut params = base_params.clone().limit(DEFAULT_LIST_PAGE_SIZE);
         if let Some(token) = &continue_token {
             params = params.continue_token(token);
         }
-        let list = api.list(&params).await?;
+        let list = match api.list(&params).await {
+            Ok(list) => list,
+            // The continue token expired between pages (410 Gone): start over once.
+            Err(kube::Error::Api(resp))
+                if resp.code == 410 && continue_token.is_some() && !restarted =>
+            {
+                restarted = true;
+                continue_token = None;
+                items.clear();
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         continue_token = list.metadata.continue_.clone().filter(|t| !t.is_empty());
         items.extend(list.items);
         if continue_token.is_none() {
@@ -6184,7 +6197,7 @@ mod tests {
         // into every get_pod payload. They must stay unresolved until the user
         // explicitly calls reveal_env_var. The client points at an unroutable
         // address - if this test hangs or errors, the secret arm hit the API.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let config = kube::Config::new("http://127.0.0.1:1".parse().unwrap());
         let client = kube::Client::try_from(config).expect("client");
 

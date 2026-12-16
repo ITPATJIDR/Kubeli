@@ -782,6 +782,10 @@
       "reconnect": "Mit dem letzten Cluster verbinden",
       "selector": "Cluster-Auswahl anzeigen"
     },
+    "autoCheckUpdates": {
+      "title": "Automatisch nach Updates suchen",
+      "description": "Beim Start und stündlich nach Updates suchen"
+    },
     "autoInstallUpdates": {
       "title": "Updates automatisch installieren",
       "description": "Updates beim Start automatisch herunterladen und installieren"
@@ -1180,13 +1184,7 @@
     "resetColumns": "Layout zurücksetzen",
     "resizeColumn": "Ziehen zum Anpassen, Doppelklick passt an den Inhalt an",
     "columnsHint": "Spaltenköpfe ziehen zum Verschieben",
-    "columnsCustomized": "Spalten (angepasst)",
-    "showingRange": "{start}–{end} von {total}",
-    "rowsPerPage": "Zeilen",
-    "firstPage": "Erste Seite",
-    "previousPage": "Vorherige Seite",
-    "nextPage": "Nächste Seite",
-    "lastPage": "Letzte Seite"
+    "columnsCustomized": "Spalten (angepasst)"
   },
   "resourceDetail": {
     "overview": "Übersicht",

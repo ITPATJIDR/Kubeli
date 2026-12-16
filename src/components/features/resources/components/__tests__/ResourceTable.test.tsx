@@ -151,6 +151,73 @@ describe("ResourceTable virtualization", () => {
   });
 });
 
+describe("ResourceTable pinned actions", () => {
+  // Regression: the pinned column replaced the actions menu, so views with
+  // only row actions (Events, Leases) lost every visible action.
+  it("shows the actions menu when a view only has context menu items", () => {
+    const { container } = render(
+      <ResourceTable
+        {...baseProps}
+        data={makeItems(2)}
+        contextMenuItems={() => [{ label: "Delete", onClick: jest.fn() }]}
+      />
+    );
+    const cells = container.querySelectorAll("td[data-pinned-actions]");
+    expect(cells.length).toBe(2);
+    expect(cells[0].querySelector("button[aria-label='Actions']")).not.toBeNull();
+  });
+
+  it("lets Enter on a pinned button act on that button, not the focused row", () => {
+    const onRowClick = jest.fn();
+    const onViewLogs = jest.fn();
+    const { container } = render(
+      <ResourceTable
+        {...baseProps}
+        data={makeItems(3)}
+        onRowClick={onRowClick}
+        onViewLogs={onViewLogs}
+      />
+    );
+    const grid = container.querySelector<HTMLElement>("[tabindex='0']")!;
+    fireEvent.keyDown(grid, { key: "ArrowDown" });
+    const logsButton = container.querySelector<HTMLElement>(
+      "td[data-pinned-actions] button[aria-label='logs.viewLogs']"
+    )!;
+    fireEvent.keyDown(logsButton, { key: "Enter" });
+    expect(onRowClick).not.toHaveBeenCalled();
+  });
+});
+
+describe("ResourceTable first paint", () => {
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it("sizes columns from real rows before the first paint", () => {
+    // Regression: the first pass rendered no rows (the virtualizer had not
+    // measured its viewport yet), so columns were sized from the header
+    // alone and only widened 150 ms later -- a visible jump.
+    jest.useFakeTimers();
+    jest
+      .spyOn(HTMLElement.prototype, "scrollWidth", "get")
+      .mockImplementation(function (this: HTMLElement) {
+        return this.tagName === "TD" && this.textContent?.startsWith("pod-")
+          ? 300
+          : 0;
+      });
+
+    const { container } = render(
+      <ResourceTable {...baseProps} data={makeItems(20)} />
+    );
+
+    const nameHead = container.querySelector<HTMLElement>(
+      'th[data-column-key="name"]'
+    )!;
+    // No timers advanced: this is the width the user sees on first paint.
+    expect(parseInt(nameHead.style.width, 10)).toBeGreaterThanOrEqual(300);
+  });
+});
+
 describe("ResourceTable text selection", () => {
   afterEach(() => window.getSelection()?.removeAllRanges());
 
