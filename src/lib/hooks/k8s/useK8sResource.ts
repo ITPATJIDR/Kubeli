@@ -442,16 +442,17 @@ export function useK8sResource<T>(
       return true;
     };
 
-    const applyUpdate = (updater: (prev: T[]) => T[], persist: boolean) => {
+    // Disk writes only on Synced: writing the full list on every delta floods
+    // IPC and SQLite on busy clusters.
+    const applyUpdate = (updater: (prev: T[]) => T[], persistToDisk: boolean) => {
       setData((prev) => {
         const raw = updater(prev);
         const next = postProcess ? postProcess(raw) : raw;
-        if (persist) {
-          setCache(cacheKey, next, {
-            context: clusterContext,
-            resourceName: displayName,
-          });
-        }
+        setCache(
+          cacheKey,
+          next,
+          persistToDisk ? { context: clusterContext, resourceName: displayName } : undefined
+        );
         return next;
       });
     };
@@ -499,7 +500,7 @@ export function useK8sResource<T>(
               return next;
             }
             return [...prev, payload.data];
-          }, true);
+          }, false);
           break;
         }
         case "Deleted": {
@@ -507,7 +508,7 @@ export function useK8sResource<T>(
           if (!uid) break;
           applyUpdate(
             (prev) => prev.filter((item) => getUid(item) !== uid),
-            true
+            false
           );
           break;
         }

@@ -3,7 +3,7 @@ use crate::k8s::AppState;
 use chrono::{DateTime, SecondsFormat, Utc};
 use k8s_openapi::api::core::v1::{ContainerStatus, Pod};
 use kube::{
-    api::{DynamicObject, ListParams, Patch, PatchParams, PostParams},
+    api::{DeleteParams, DynamicObject, ListParams, Patch, PatchParams, PostParams},
     discovery::ApiResource,
     Api, Client,
 };
@@ -1331,7 +1331,9 @@ fn is_leaf_executable_type(node_type: &str) -> bool {
 
 /// Mutates a Workflow JSON document in-place to retry failed/error nodes
 /// following Argo Workflows' `FormulateRetryWorkflow` conventions.
-pub(crate) fn formulate_retry_workflow(val: &mut Value) -> Result<(), String> {
+/// Returns the IDs of the failed nodes it reset; their pods must be deleted
+/// before the update, or the controller reuses them and fails the node again.
+pub(crate) fn formulate_retry_workflow(val: &mut Value) -> Result<HashSet<String>, String> {
     let phase = val
         .get("status")
         .and_then(|s| s.get("phase"))
@@ -1358,6 +1360,7 @@ pub(crate) fn formulate_retry_workflow(val: &mut Value) -> Result<(), String> {
         labels.remove("workflows.argoproj.io/phase");
     }
 
+    let mut removed = HashSet::new();
     if let Some(status) = val.get_mut("status").and_then(|s| s.as_object_mut()) {
         status.insert("phase".to_string(), json!("Running"));
         status.remove("finishedAt");
@@ -1387,6 +1390,7 @@ pub(crate) fn formulate_retry_workflow(val: &mut Value) -> Result<(), String> {
             for id in &to_delete {
                 nodes_map.remove(id);
             }
+            removed = to_delete.clone();
 
             for node in nodes_map.values_mut() {
                 if let Some(node_obj) = node.as_object_mut() {
@@ -1412,7 +1416,7 @@ pub(crate) fn formulate_retry_workflow(val: &mut Value) -> Result<(), String> {
         }
     }
 
-    Ok(())
+    Ok(removed)
 }
 
 /// Builds a fresh Workflow manifest from an existing Workflow so the Argo
@@ -1719,14 +1723,36 @@ pub async fn retry_argo_workflow(
 ) -> Result<(), String> {
     let client = state.k8s.get_client().await.map_err(|e| e.to_string())?;
     let ar = workflow_api_resource();
-    let api: Api<DynamicObject> = Api::namespaced_with(client, &namespace, &ar);
+    let api: Api<DynamicObject> = Api::namespaced_with(client.clone(), &namespace, &ar);
 
     let obj = api
         .get(&name)
         .await
         .map_err(|e| format!("Failed to get Argo Workflow: {}", e))?;
     let mut val = serde_json::to_value(&obj).map_err(|e| e.to_string())?;
-    formulate_retry_workflow(&mut val)?;
+    let reset_nodes = formulate_retry_workflow(&mut val)?;
+
+    // Same order as Argo's own retry: delete the failed pods, then update the workflow.
+    let pod_api: Api<Pod> = Api::namespaced(client, &namespace);
+    let pod_lp = ListParams::default().labels(&format!("workflows.argoproj.io/workflow={}", name));
+    let pods = list_items_paginated(&pod_api, &pod_lp)
+        .await
+        .map_err(|e| format!("Failed to list Argo Workflow pods: {}", e))?;
+    for pod in pods {
+        let Some((node_id, _)) = extract_pod_meta(&pod) else {
+            continue;
+        };
+        if !reset_nodes.contains(&node_id) {
+            continue;
+        }
+        let pod_name = pod.metadata.name.unwrap_or_default();
+        match pod_api.delete(&pod_name, &DeleteParams::default()).await {
+            Ok(_) => {}
+            Err(kube::Error::Api(status)) if status.code == 404 => {}
+            Err(e) => return Err(format!("Failed to delete pod {}: {}", pod_name, e)),
+        }
+    }
+
     let updated: DynamicObject = serde_json::from_value(val).map_err(|e| e.to_string())?;
 
     api.replace(&name, &PostParams::default(), &updated)
@@ -2078,8 +2104,14 @@ mod tests {
     #[test]
     fn formulate_retry_removes_failed_leaf_pods_and_resets_parents() {
         let mut wf = sample_workflow();
-        formulate_retry_workflow(&mut wf).unwrap();
+        let reset_nodes = formulate_retry_workflow(&mut wf).unwrap();
 
+        // Regression: the pods of these nodes must be deleted, or Argo reuses
+        // the failed pod and the retried node fails again without running.
+        assert_eq!(
+            reset_nodes,
+            HashSet::from(["etl-pipeline-abc-200".to_string()])
+        );
         assert_eq!(wf["status"]["phase"], "Running");
         assert!(wf["status"].get("finishedAt").is_none());
         assert!(wf["spec"].get("shutdown").is_none());
